@@ -25,8 +25,34 @@ export interface Project {
   updated_at: string
 }
 
+export type StretchMode = 'none' | 'resample' | 'stretch'
+
+/** 백엔드 ClipOut과 같은 모양 */
+export interface Clip {
+  id: number
+  track_id: number
+  stem_id: number
+  start_tick: number
+  offset_frames: number
+  length_frames: number
+  stretch_mode: StretchMode
+}
+
+export interface Track {
+  id: number
+  project_id: number
+  name: string
+  position: number
+  gain_db: number
+  pan: number
+  muted: boolean
+  solo: boolean
+  clips: Clip[]
+}
+
 export interface ProjectDetail extends Project {
   stems: Stem[]
+  tracks: Track[]
 }
 
 export class ApiError extends Error {
