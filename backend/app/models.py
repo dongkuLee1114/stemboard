@@ -28,3 +28,6 @@ class Stem(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    @property
+    def duration_sec(self) -> float:
+        return self.frames / self.sample_rate    

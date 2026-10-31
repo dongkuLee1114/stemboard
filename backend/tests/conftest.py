@@ -39,3 +39,27 @@ def db(migrated_db):
     session.close()
     transaction.rollback()
     connection.close()
+
+    
+
+@pytest.fixture
+def storage(tmp_path):
+    from app.storage import LocalStorage
+
+    return LocalStorage(tmp_path / "storage")
+
+
+@pytest.fixture
+def client(db, storage):
+    """API 테스트용 클라이언트. DB는 테스트 트랜잭션, 저장소는 임시 폴더로 바꿔 끼운다."""
+    from fastapi.testclient import TestClient
+
+    from app.db import get_db
+    from app.deps import get_storage
+    from app.main import app
+
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_storage] = lambda: storage
+    with TestClient(app) as c:
+        yield c
+    app.dependency_overrides.clear()
