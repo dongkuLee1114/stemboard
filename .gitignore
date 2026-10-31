@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# 환경변수 (API 키, DB 주소 등)
+.env
+.env.*
+!.env.example
+
+# 오디오 파일 (대용량 스템 커밋 방지)
+*.wav
+*.flac
+*.mp3
+
+# OS
+Thumbs.db
+.DS_Store
