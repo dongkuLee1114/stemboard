@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -7,10 +9,11 @@ from app.db import get_db
 from app.deps import get_plan, get_storage
 from app.models import Stem
 from app.plans import Plan, PlanLimitError, check_upload
-from app.schemas import StemOut
+from app.routers.projects import get_project_or_404
+from app.schemas import StemOut, StemUpdate
 from app.storage import Storage, sha256_of, stem_key
 
-router = APIRouter(prefix="/stems", tags=["stems"])
+router = APIRouter(tags=["stems"])
 
 
 def clean_filename(name: str | None) -> str:
@@ -19,13 +22,18 @@ def clean_filename(name: str | None) -> str:
     return (base or "untitled.wav")[:255]
 
 
-@router.post("", response_model=StemOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/projects/{project_id}/stems", response_model=StemOut, status_code=status.HTTP_201_CREATED
+)
 def upload_stem(
+    project_id: int,
     file: UploadFile,
+    bpm: Annotated[float | None, Form(gt=0, le=999)] = None,
     db: Session = Depends(get_db),
     storage: Storage = Depends(get_storage),
     plan: Plan = Depends(get_plan),
 ):
+    project = get_project_or_404(project_id, db)
     data = file.file
 
     # 1) WAV인지, 헤더 정보는 무엇인지
@@ -50,6 +58,7 @@ def upload_stem(
 
     # 4) DB에 정보 기록
     stem = Stem(
+        project=project,
         sha256=digest,
         storage_key=key,
         original_filename=clean_filename(file.filename),
@@ -58,6 +67,7 @@ def upload_stem(
         channels=info.channels,
         frames=info.frames,
         subtype=info.subtype,
+        bpm=bpm,
     )
     db.add(stem)
     db.commit()
@@ -72,12 +82,23 @@ def get_stem_or_404(stem_id: int, db: Session) -> Stem:
     return stem
 
 
-@router.get("/{stem_id}", response_model=StemOut)
+@router.get("/stems/{stem_id}", response_model=StemOut)
 def read_stem(stem_id: int, db: Session = Depends(get_db)):
     return get_stem_or_404(stem_id, db)
 
 
-@router.get("/{stem_id}/audio")
+@router.patch("/stems/{stem_id}", response_model=StemOut)
+def update_stem(stem_id: int, body: StemUpdate, db: Session = Depends(get_db)):
+    """스템 원래 BPM 입력/수정. null을 보내면 BPM 정보를 지운다."""
+    stem = get_stem_or_404(stem_id, db)
+    if "bpm" in body.model_fields_set:
+        stem.bpm = body.bpm
+    db.commit()
+    db.refresh(stem)
+    return stem
+
+
+@router.get("/stems/{stem_id}/audio")
 def read_stem_audio(
     stem_id: int,
     db: Session = Depends(get_db),

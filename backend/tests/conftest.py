@@ -63,3 +63,10 @@ def client(db, storage):
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
+    
+@pytest.fixture
+def project(client):
+    """API로 만든 테스트용 프로젝트 (JSON 응답)."""
+    res = client.post("/api/projects", json={"name": "Test Project", "bpm": 128})
+    assert res.status_code == 201
+    return res.json()

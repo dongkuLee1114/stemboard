@@ -1,5 +1,6 @@
-import { useRef, useState, type ChangeEvent, type DragEvent } from 'react'
-import { stemAudioUrl, uploadStem, type Plan, type Stem } from './api'
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
+import { ApiError, createProject, getProject, stemAudioUrl, uploadStem, type Plan, type Stem } from './api'
+import { loadProjectId, saveProjectId } from './currentProject'
 import { formatBitDepth, formatChannels, formatDuration, formatSampleRate, formatSize } from './format'
 import './App.css'
 
@@ -13,6 +14,45 @@ function App() {
   const [entries, setEntries] = useState<Entry[]>([])
   const [dragging, setDragging] = useState(false)
   const nextKey = useRef(0)
+  const projectId = useRef<number | null>(loadProjectId())
+
+  // 이전에 쓰던 프로젝트가 있으면 그 스템 목록을 불러온다 (새로고침해도 목록 유지)
+  useEffect(() => {
+    const id = projectId.current
+    if (id === null) return
+    let cancelled = false // 개발 모드에서 effect가 두 번 실행돼도 목록이 중복되지 않게
+
+    getProject(id)
+      .then((project) => {
+        if (cancelled) return
+        const loaded: Entry[] = project.stems
+          .toReversed() // 최신 업로드가 위로
+          .map((stem) => ({ key: nextKey.current++, filename: stem.original_filename, status: 'done', stem }))
+        // 불러오는 사이에 시작된 업로드가 있을 수 있으니, 덮어쓰지 않고 뒤에 붙인다
+        setEntries((prev) => [...prev, ...loaded])
+      })
+      .catch((err) => {
+        // 프로젝트가 지워졌으면 기억을 지우고, 다음 업로드 때 새로 만든다
+        if (err instanceof ApiError && err.status === 404) {
+          projectId.current = null
+          saveProjectId(null)
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  /** 프로젝트가 없으면 첫 업로드 때 만든다 */
+  async function ensureProject(): Promise<number> {
+    if (projectId.current === null) {
+      const project = await createProject('My Project')
+      projectId.current = project.id
+      saveProjectId(project.id)
+    }
+    return projectId.current
+  }
 
   const replace = (next: Entry) =>
     setEntries((prev) => prev.map((e) => (e.key === next.key ? next : e)))
@@ -25,7 +65,7 @@ function App() {
       const filename = file.name
       setEntries((prev) => [{ key, filename, status: 'uploading' }, ...prev])
       try {
-        const stem = await uploadStem(file, plan)
+        const stem = await uploadStem(await ensureProject(), file, plan)
         replace({ key, filename, status: 'done', stem })
       } catch (err) {
         const message = err instanceof Error ? err.message : '알 수 없는 오류'
@@ -33,7 +73,6 @@ function App() {
       }
     }
   }
-
   function onDrop(e: DragEvent) {
     e.preventDefault()
     setDragging(false)

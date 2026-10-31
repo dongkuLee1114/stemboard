@@ -10,7 +10,23 @@ export interface Stem {
   subtype: string
   size_bytes: number
   duration_sec: number
+  bpm: number | null
+  project_id: number
   created_at: string
+}
+
+export interface Project {
+  id: number
+  name: string
+  bpm: number
+  time_sig_num: number
+  time_sig_den: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ProjectDetail extends Project {
+  stems: Stem[]
 }
 
 export class ApiError extends Error {
@@ -33,17 +49,31 @@ async function errorMessage(res: Response): Promise<string> {
   return `요청 실패 (${res.status})`
 }
 
-export async function uploadStem(file: File, plan: Plan): Promise<Stem> {
+/** 응답이 실패면 ApiError를 던지고, 성공이면 JSON을 돌려준다 */
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init)
+  if (!res.ok) throw new ApiError(res.status, await errorMessage(res))
+  return res.json()
+}
+
+const json = (body: unknown): RequestInit => ({
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+export const createProject = (name: string, bpm = 120) =>
+  request<Project>('/api/projects', { method: 'POST', ...json({ name, bpm }) })
+
+export const getProject = (id: number) => request<ProjectDetail>(`/api/projects/${id}`)
+
+export function uploadStem(projectId: number, file: File, plan: Plan): Promise<Stem> {
   const form = new FormData()
   form.append('file', file)
-
-  const res = await fetch('/api/stems', {
+  return request<Stem>(`/api/projects/${projectId}/stems`, {
     method: 'POST',
     body: form,
     headers: { 'X-Plan': plan }, // 임시: 로그인 구현 전까지 플랜을 헤더로 전달
   })
-  if (!res.ok) throw new ApiError(res.status, await errorMessage(res))
-  return res.json()
 }
 
 export const stemAudioUrl = (id: number) => `/api/stems/${id}/audio`
