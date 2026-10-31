@@ -1,9 +1,18 @@
 from datetime import datetime
+from enum import StrEnum
 
 from sqlalchemy import BigInteger, CheckConstraint, DateTime, Float, ForeignKey, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
+
+PPQ = 960  # 1박(4분음표) = 960틱. 클립의 타임라인 위치 단위
+
+
+class StretchMode(StrEnum):
+    NONE = "none"  # 오디오 길이 고정. BPM이 바뀌면 시작 위치만 그리드를 따라감
+    RESAMPLE = "resample"  # 속도+피치 같이 변경 (턴테이블처럼)
+    STRETCH = "stretch"  # 피치 유지, 길이만 변경
 
 
 class Project(Base):
@@ -30,6 +39,9 @@ class Project(Base):
     # 프로젝트를 지우면 소속 스템 기록도 함께 지워진다 (DB의 ON DELETE CASCADE)
     stems: Mapped[list["Stem"]] = relationship(
         back_populates="project", passive_deletes=True, order_by="Stem.id"
+    )
+    tracks: Mapped[list["Track"]] = relationship(
+        back_populates="project", passive_deletes=True, order_by="(Track.position, Track.id)"
     )
 
 
@@ -70,3 +82,58 @@ class Stem(Base):
     @property
     def duration_sec(self) -> float:
         return self.frames / self.sample_rate
+
+
+class Track(Base):
+    __tablename__ = "tracks"
+    __table_args__ = (
+        CheckConstraint("gain_db BETWEEN -60 AND 12", name="ck_tracks_gain_db_range"),
+        CheckConstraint("pan BETWEEN -1 AND 1", name="ck_tracks_pan_range"),
+        CheckConstraint("position >= 0", name="ck_tracks_position"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(100))
+    position: Mapped[int] = mapped_column(default=0)  # 위에서부터의 순서
+    gain_db: Mapped[float] = mapped_column(Float, default=0.0)
+    pan: Mapped[float] = mapped_column(Float, default=0.0)  # -1(왼쪽) ~ 1(오른쪽)
+    muted: Mapped[bool] = mapped_column(default=False)
+    solo: Mapped[bool] = mapped_column(default=False)
+
+    project: Mapped[Project] = relationship(back_populates="tracks")
+    clips: Mapped[list["Clip"]] = relationship(
+        back_populates="track", passive_deletes=True, order_by="(Clip.start_tick, Clip.id)"
+    )
+
+
+class Clip(Base):
+    """플레이리스트 위의 오디오 조각 하나. 오디오를 복사하지 않고 스템의 한 구간을 '참조'한다.
+
+    - 타임라인 위치: start_tick (박자 단위, PPQ 기준)
+    - 원본 구간: offset_frames부터 length_frames만큼 (샘플 단위)
+    """
+
+    __tablename__ = "clips"
+    __table_args__ = (
+        CheckConstraint("start_tick >= 0", name="ck_clips_start_tick"),
+        CheckConstraint("offset_frames >= 0", name="ck_clips_offset_frames"),
+        CheckConstraint("length_frames > 0", name="ck_clips_length_frames"),
+        CheckConstraint(
+            "stretch_mode IN ('none', 'resample', 'stretch')", name="ck_clips_stretch_mode"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id", ondelete="CASCADE"), index=True)
+    stem_id: Mapped[int] = mapped_column(ForeignKey("stems.id", ondelete="CASCADE"), index=True)
+
+    start_tick: Mapped[int] = mapped_column(BigInteger)
+    offset_frames: Mapped[int] = mapped_column(BigInteger, default=0)
+    length_frames: Mapped[int] = mapped_column(BigInteger)
+    stretch_mode: Mapped[str] = mapped_column(String(16), default=StretchMode.NONE.value)
+
+    track: Mapped[Track] = relationship(back_populates="clips")
+    stem: Mapped[Stem] = relationship()

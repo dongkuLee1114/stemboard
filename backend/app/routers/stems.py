@@ -2,12 +2,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
 from app.audio import InvalidAudioError, probe
 from app.db import get_db
 from app.deps import get_plan, get_storage
-from app.models import Stem
+from app.models import Clip, Stem, StretchMode
 from app.plans import Plan, PlanLimitError, check_upload
 from app.routers.projects import get_project_or_404
 from app.schemas import StemOut, StemUpdate
@@ -92,6 +93,15 @@ def update_stem(stem_id: int, body: StemUpdate, db: Session = Depends(get_db)):
     """스템 원래 BPM 입력/수정. null을 보내면 BPM 정보를 지운다."""
     stem = get_stem_or_404(stem_id, db)
     if "bpm" in body.model_fields_set:
+        if body.bpm is None and db.scalar(
+            select(
+                exists().where(Clip.stem_id == stem.id, Clip.stretch_mode != StretchMode.NONE)
+            )
+        ):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "resample/stretch 모드로 쓰이는 클립이 있어서 BPM을 지울 수 없습니다",
+            )
         stem.bpm = body.bpm
     db.commit()
     db.refresh(stem)
@@ -105,8 +115,14 @@ def read_stem_audio(
     storage: Storage = Depends(get_storage),
 ):
     stem = get_stem_or_404(stem_id, db)
+    key, size = stem.storage_key, stem.size_bytes
+
+    # 전송은 오래 걸릴 수 있다 (브라우저가 재생 중 연결을 붙잡고 있는 경우 등).
+    # 그동안 DB 트랜잭션이 열려 있으면 stems 테이블이 잠겨 마이그레이션이 멈추므로, 먼저 닫는다.
+    db.close()
+
     return StreamingResponse(
-        storage.open(stem.storage_key),
+        storage.open(key),
         media_type="audio/wav",
-        headers={"Content-Length": str(stem.size_bytes)},
+        headers={"Content-Length": str(size)},
     )
