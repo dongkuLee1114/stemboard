@@ -3,7 +3,9 @@ import { PPQ, clipLengthTicks, ticksPerBar, ticksPerBeat, type Tempo } from './t
 
 /** 화면 배치 상수 (px) */
 export const RULER_HEIGHT = 28
-export const TRACK_HEIGHT = 72
+export const TRACK_HEIGHT = 72 // 기본 트랙 높이
+export const MIN_TRACK_HEIGHT = 28
+export const MAX_TRACK_HEIGHT = 200
 
 /** 줌 = 1틱이 몇 px인가. 기본: 1마디(3840틱) ≈ 96px */
 export const DEFAULT_PX_PER_TICK = 0.025
@@ -19,9 +21,9 @@ export const xToTick = (x: number, pxPerTick: number, scrollLeft: number) =>
   (x + scrollLeft) / pxPerTick
 
 /** 화면 y 좌표가 몇 번째 트랙인지. 눈금자 위면 -1 */
-export function trackIndexAtY(y: number): number {
+export function trackIndexAtY(y: number, trackHeight = TRACK_HEIGHT): number {
   if (y < RULER_HEIGHT) return -1
-  return Math.floor((y - RULER_HEIGHT) / TRACK_HEIGHT)
+  return Math.floor((y - RULER_HEIGHT) / trackHeight)
 }
 
 /**
@@ -74,8 +76,9 @@ export function hitTest(
   bpm: number,
   pxPerTick: number,
   scrollLeft: number,
+  trackHeight = TRACK_HEIGHT,
 ): Hit | null {
-  const trackIndex = trackIndexAtY(y)
+  const trackIndex = trackIndexAtY(y, trackHeight)
   const track = tracks[trackIndex]
   if (!track) return null
 
@@ -105,7 +108,20 @@ export const toContentY = (viewY: number, scrollTop: number) =>
   viewY < RULER_HEIGHT ? viewY : viewY + scrollTop
 
 /** 트랙 영역 전체 높이. 맨 아래에 빈 레인 하나를 더 둬서 '새 트랙'으로 끌어다 놓을 자리를 만든다 */
-export const contentHeight = (trackCount: number) => RULER_HEIGHT + (trackCount + 1) * TRACK_HEIGHT
+export const contentHeight = (trackCount: number, trackHeight = TRACK_HEIGHT) =>
+  RULER_HEIGHT + (trackCount + 1) * trackHeight
+
+/**
+ * 세로 확대/축소 (Alt + 휠): 트랙 높이를 바꾼다.
+ * 마우스 아래에 있던 트랙 위치가 확대 후에도 그대로 마우스 아래에 있도록 세로 스크롤을 보정한다.
+ * @param anchorY 마우스의 화면 y (캔버스 기준)
+ */
+export function zoomTracksAt(trackHeight: number, factor: number, anchorY: number, scrollTop: number) {
+  const next = Math.round(Math.min(MAX_TRACK_HEIGHT, Math.max(MIN_TRACK_HEIGHT, trackHeight * factor)))
+  const fromTop = Math.max(0, anchorY - RULER_HEIGHT) // 눈금자 아래로 몇 px
+  const position = (fromTop + scrollTop) / trackHeight // 몇 번째 트랙의 어디쯤 (소수)
+  return { trackHeight: next, scrollTop: Math.max(0, position * next - fromTop) }
+}
 
 const LINE_PX = 16 // 휠이 '줄' 단위로 오는 브라우저(Firefox)에서 한 줄 = 16px
 const PAGE_PX = 400

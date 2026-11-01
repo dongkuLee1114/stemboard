@@ -16,7 +16,12 @@ const formatPan = (pan: number) =>
 export function TrackHeader({ track, height, silencedBySolo, onChange }: Props) {
   return (
     <div
-      className={`track-header ${track.muted || silencedBySolo ? 'silent' : ''}`}
+      className={[
+        'track-header',
+        track.muted || silencedBySolo ? 'silent' : '',
+        height < 58 ? 'compact' : '', // 볼륨 줄 숨김
+        height < 40 ? 'tiny' : '', // 이름만
+      ].join(' ')}
       style={{ height }}
     >
       <div className="track-name" title={track.name}>

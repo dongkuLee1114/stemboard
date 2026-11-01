@@ -48,6 +48,8 @@ export interface DrawArgs {
   scrollLeft: number
   /** 트랙 영역 세로 스크롤 (눈금자는 고정) */
   scrollTop?: number
+  /** 트랙 높이 (세로 확대/축소) */
+  trackHeight?: number
   theme: Theme
   selectedClipId?: number | null
   /** 자르기 도구일 때 마우스가 가리키는 자를 위치 (틱) */
@@ -65,6 +67,7 @@ export interface DrawArgs {
 export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
   const { width, height, pxPerTick, scrollLeft, theme } = a
   const scrollTop = a.scrollTop ?? 0
+  const TH = a.trackHeight ?? TRACK_HEIGHT
 
   ctx.fillStyle = theme.bg
   ctx.fillRect(0, 0, width, height)
@@ -82,10 +85,10 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
   // ---- 트랙 레인 (번갈아 색) ----
   a.tracks.forEach((_, i) => {
     ctx.fillStyle = i % 2 === 0 ? theme.laneA : theme.laneB
-    ctx.fillRect(0, RULER_HEIGHT + i * TRACK_HEIGHT, width, TRACK_HEIGHT)
+    ctx.fillRect(0, RULER_HEIGHT + i * TH, width, TH)
   })
 
-  const lanesBottom = RULER_HEIGHT + a.tracks.length * TRACK_HEIGHT
+  const lanesBottom = RULER_HEIGHT + a.tracks.length * TH
 
   if (a.tracks.length === 0 && !a.dropGuide) {
     ctx.fillStyle = theme.textDim
@@ -115,8 +118,8 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
   ctx.font = '12px system-ui, sans-serif'
   ctx.textBaseline = 'top'
   a.tracks.forEach((track, i) => {
-    const top = RULER_HEIGHT + i * TRACK_HEIGHT + 3
-    const h = TRACK_HEIGHT - 6
+    const top = RULER_HEIGHT + i * TH + 3
+    const h = TH - 6
     if (top > visibleBottom || top + h < visibleTop) return // 화면 위아래 밖 트랙은 건너뜀
     ctx.globalAlpha = a.silentTrackIds?.has(track.id) ? 0.35 : 1
     for (const clip of track.clips) {
@@ -146,7 +149,7 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
       ctx.clip()
 
       const peaks = a.peaks?.get(stem.id)
-      if (peaks) drawWaveform(ctx, peaks, clip.offset_frames, clip.length_frames, x, w, top + 16, h - 16, width)
+      if (peaks && h - 16 >= 6) drawWaveform(ctx, peaks, clip.offset_frames, clip.length_frames, x, w, top + 16, h - 16, width)
 
       ctx.fillStyle = `hsl(${hue} 60% 28% / 0.9)`
       ctx.fillRect(x, top, w, 16)
@@ -162,12 +165,12 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
   // ---- 자르기 위치 안내선 ----
   if (a.sliceGuide) {
     const x = Math.round(tickToX(a.sliceGuide.tick, pxPerTick, scrollLeft)) + 0.5
-    const top = RULER_HEIGHT + a.sliceGuide.trackIndex * TRACK_HEIGHT
+    const top = RULER_HEIGHT + a.sliceGuide.trackIndex * TH
     ctx.strokeStyle = '#fff'
     ctx.setLineDash([3, 3])
     ctx.beginPath()
     ctx.moveTo(x, top)
-    ctx.lineTo(x, top + TRACK_HEIGHT)
+    ctx.lineTo(x, top + TH)
     ctx.stroke()
     ctx.setLineDash([])
   }
@@ -176,16 +179,16 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
   if (a.dropGuide) {
     const g = a.dropGuide
     const x = Math.round(tickToX(g.tick, pxPerTick, scrollLeft)) + 0.5
-    const top = RULER_HEIGHT + (g.trackIndex ?? a.tracks.length) * TRACK_HEIGHT
+    const top = RULER_HEIGHT + (g.trackIndex ?? a.tracks.length) * TH
     if (g.trackIndex === null) {
       ctx.fillStyle = 'rgba(240, 166, 60, 0.10)' // 새 트랙이 생길 자리
-      ctx.fillRect(0, top, width, TRACK_HEIGHT)
+      ctx.fillRect(0, top, width, TH)
     }
     ctx.strokeStyle = '#f0a63c'
     ctx.lineWidth = 2
     ctx.beginPath()
     ctx.moveTo(x, top)
-    ctx.lineTo(x, top + TRACK_HEIGHT)
+    ctx.lineTo(x, top + TH)
     ctx.stroke()
     ctx.lineWidth = 1
     ctx.fillStyle = '#f0a63c'

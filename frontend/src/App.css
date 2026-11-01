@@ -319,19 +319,23 @@
   width: 50px;
 }
 
-.playlist-scroller {
+.playlist-viewport {
+  position: relative;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
+}
+
+/* 아래층: 스크롤바 전용. 안에는 내용 크기만큼의 빈 상자만 있다 */
+.playlist-scroller {
+  position: absolute;
+  inset: 0;
   overflow: auto;
 }
 
-.playlist-spacer {
-  position: relative;
-}
-
-/* 캔버스는 스크롤해도 보이는 영역에 붙어 있고, 스크롤 위치만큼 내용을 옮겨 그린다 */
+/* 위층: 보이는 영역만 그리는 캔버스. 스크롤 위치만큼 내용을 옮겨 그린다 */
 .playlist-canvas {
-  position: sticky;
+  position: absolute;
   top: 0;
   left: 0;
   display: block;
@@ -439,7 +443,7 @@
   cursor: grab;
 }
 
-.playlist-scroller.drop-active {
+.playlist-viewport.drop-active {
   outline: 2px dashed var(--accent-border);
   outline-offset: -2px;
 }
@@ -490,4 +494,13 @@
 .playhead.playing {
   background: #7ee08a;
   box-shadow: 0 0 4px rgba(126, 224, 138, 0.6);
+}
+
+/* 트랙을 낮게 줄이면 컨트롤을 차례로 숨긴다 */
+.track-header.compact .track-volume {
+  display: none;
+}
+
+.track-header.tiny .track-controls {
+  display: none;
 }

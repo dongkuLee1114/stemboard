@@ -30,6 +30,7 @@ import {
   RULER_HEIGHT,
   TRACK_HEIGHT,
   contentHeight,
+  zoomTracksAt,
   hitTest,
   toContentY,
   trackIndexAtY,
@@ -93,6 +94,7 @@ const GRID_LABELS: Record<Grid, string> = {
 export function Playlist(props: Props) {
   const { tracks, stems, tempo, grid } = props
   const headersRef = useRef<HTMLDivElement>(null)
+  const viewportRef = useRef<HTMLDivElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const playheadRef = useRef<HTMLDivElement>(null)
@@ -100,6 +102,7 @@ export function Playlist(props: Props) {
   const [pxPerTick, setPxPerTick] = useState(DEFAULT_PX_PER_TICK)
   const [scrollLeft, setScrollLeft] = useState(0)
   const [scrollTop, setScrollTop] = useState(0)
+  const [trackHeight, setTrackHeight] = useState(TRACK_HEIGHT) // 세로 확대/축소
   // 화면에 실제로 보이는 플레이리스트 영역 크기 (스크롤바 제외)
   const [view, setView] = useState({ width: 0, height: 0 })
   const [tool, setTool] = useState<Tool>('select')
@@ -112,7 +115,8 @@ export function Playlist(props: Props) {
   const requestedPeaks = useRef(new Set<number>())
 
   const pxRef = useRef(DEFAULT_PX_PER_TICK) // 휠 핸들러가 최신 줌 값을 보도록
-  const pendingScroll = useRef<number | null>(null) // 줌 후 맞출 스크롤 위치
+  const trackHeightRef = useRef(TRACK_HEIGHT)
+  const pendingScroll = useRef<{ left?: number; top?: number } | null>(null) // 줌 후 맞출 스크롤 위치
   const drag = useRef<Drag | null>(null)
   // 휠 클릭(가운데 버튼) 드래그로 화면 끌기
   const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
@@ -135,15 +139,24 @@ export function Playlist(props: Props) {
         const stem = stemsById.get(clip.stem_id)
         if (stem) end = Math.max(end, clipEndTick(clip, stem, tempo.bpm))
       }
-    return end + ticksPerBar(tempo) * 8
+    // 곡 끝 + 16마디, 최소 64마디까지 스크롤할 수 있게
+    return Math.max(end + ticksPerBar(tempo) * 16, ticksPerBar(tempo) * 64)
   }, [displayTracks, stemsById, tempo])
-  const contentWidth = Math.max(contentTicks * pxPerTick, view.width)
-  const fullHeight = Math.max(contentHeight(tracks.length), view.height)
+  // 스크롤 영역 크기는 '내용'으로만 정한다. 화면 크기에 맞춰 늘리면
+  // 스크롤바가 생기며 화면이 줄고 → 내용이 줄고 → 스크롤바가 사라지는 일이 반복되어 깜빡인다
+  const contentWidth = contentTicks * pxPerTick
+  const fullHeight = contentHeight(tracks.length, trackHeight)
 
   const applyZoom = useCallback((next: { pxPerTick: number; scrollLeft: number }) => {
     pxRef.current = next.pxPerTick
-    pendingScroll.current = next.scrollLeft
+    pendingScroll.current = { ...pendingScroll.current, left: next.scrollLeft }
     setPxPerTick(next.pxPerTick)
+  }, [])
+
+  const applyTrackZoom = useCallback((next: { trackHeight: number; scrollTop: number }) => {
+    trackHeightRef.current = next.trackHeight
+    pendingScroll.current = { ...pendingScroll.current, top: next.scrollTop }
+    setTrackHeight(next.trackHeight)
   }, [])
 
   // ---------- 파형: 아직 안 받은 스템의 피크를 받아온다 ----------
@@ -173,15 +186,27 @@ export function Playlist(props: Props) {
   // 휠: React의 onWheel은 브라우저 기본 동작(페이지 확대·세로 스크롤)을 막지 못해서 직접 등록한다
   useEffect(() => {
     const scroller = scrollerRef.current
+    const viewport = viewportRef.current
     const headers = headersRef.current
-    if (!scroller || !headers) return
+    if (!scroller || !viewport || !headers) return
 
-    // 플레이리스트 위: Ctrl+휠 줌, 그냥 휠 위아래, Shift+휠 좌우
+    // 플레이리스트 위: Ctrl+휠 좌우 줌, Alt+휠 위아래 줌, 그냥 휠 위아래, Shift+휠 좌우
     const onWheel = (e: WheelEvent) => {
       e.preventDefault()
+      const rect = scroller.getBoundingClientRect()
+      // 휠을 빠르게 굴리면 화면에 반영되기 전에 다음 휠이 온다. 아직 반영 전인 스크롤 값을 이어서 쓴다
+      const left = pendingScroll.current?.left ?? scroller.scrollLeft
+      const top = pendingScroll.current?.top ?? scroller.scrollTop
       if (e.ctrlKey) {
-        const rect = scroller.getBoundingClientRect()
-        applyZoom(zoomAt(pxRef.current, e.deltaY < 0 ? 1.25 : 0.8, e.clientX - rect.left, scroller.scrollLeft))
+        applyZoom(zoomAt(pxRef.current, e.deltaY < 0 ? 1.25 : 0.8, e.clientX - rect.left, left))
+        return
+      }
+      if (e.altKey) {
+        // 브라우저에 따라 Alt+휠이 deltaX로 오기도 해서 큰 쪽 값을 본다
+        const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX
+        applyTrackZoom(
+          zoomTracksAt(trackHeightRef.current, d < 0 ? 1.2 : 1 / 1.2, e.clientY - rect.top, top),
+        )
         return
       }
       const { dx, dy } = wheelToScroll(e)
@@ -195,22 +220,32 @@ export function Playlist(props: Props) {
       scroller.scrollLeft += dx
       scroller.scrollTop += dy
     }
-    scroller.addEventListener('wheel', onWheel, { passive: false })
-    headers.addEventListener('wheel', onHeaderWheel, { passive: false })
-    return () => {
-      scroller.removeEventListener('wheel', onWheel)
-      headers.removeEventListener('wheel', onHeaderWheel)
+    // Alt를 눌렀다 떼면 브라우저가 메뉴로 포커스를 옮겨서 스페이스바가 안 먹게 된다. 그걸 막는다
+    const onAltKey = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') e.preventDefault()
     }
-  }, [applyZoom])
+    viewport.addEventListener('wheel', onWheel, { passive: false })
+    headers.addEventListener('wheel', onHeaderWheel, { passive: false })
+    window.addEventListener('keydown', onAltKey)
+    window.addEventListener('keyup', onAltKey)
+    return () => {
+      viewport.removeEventListener('wheel', onWheel)
+      headers.removeEventListener('wheel', onHeaderWheel)
+      window.removeEventListener('keydown', onAltKey)
+      window.removeEventListener('keyup', onAltKey)
+    }
+  }, [applyZoom, applyTrackZoom])
 
   useLayoutEffect(() => {
     const scroller = scrollerRef.current
-    if (scroller && pendingScroll.current !== null) {
-      scroller.scrollLeft = pendingScroll.current
-      pendingScroll.current = null
-      setScrollLeft(scroller.scrollLeft)
-    }
-  }, [pxPerTick])
+    const pending = pendingScroll.current
+    if (!scroller || !pending) return
+    if (pending.left !== undefined) scroller.scrollLeft = pending.left
+    if (pending.top !== undefined) scroller.scrollTop = pending.top
+    pendingScroll.current = null
+    setScrollLeft(scroller.scrollLeft)
+    setScrollTop(scroller.scrollTop)
+  }, [pxPerTick, trackHeight])
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current
@@ -232,6 +267,7 @@ export function Playlist(props: Props) {
       pxPerTick,
       scrollLeft,
       scrollTop,
+      trackHeight,
       theme: readTheme(canvas),
       selectedClipId: selectedId,
       sliceGuide: tool === 'slice' ? sliceGuide : null,
@@ -249,6 +285,7 @@ export function Playlist(props: Props) {
     pxPerTick,
     scrollLeft,
     scrollTop,
+    trackHeight,
     selectedId,
     tool,
     sliceGuide,
@@ -266,9 +303,12 @@ export function Playlist(props: Props) {
     const line = playheadRef.current
     const scroller = scrollerRef.current
     if (!line || !scroller) return
+    // 선은 화면(보이는 영역) 위에 얹혀 있어서, 스크롤만큼 빼서 놓는다
     const place = (tick: number) => {
       const x = tick * pxPerTick
-      line.style.transform = `translateX(${x}px)`
+      const viewX = x - scroller.scrollLeft
+      line.style.transform = `translateX(${viewX}px)`
+      line.style.visibility = viewX < 0 || viewX > scroller.clientWidth ? 'hidden' : 'visible'
       return x
     }
     if (!playing) {
@@ -286,12 +326,12 @@ export function Playlist(props: Props) {
     }
     loop()
     return () => cancelAnimationFrame(frame)
-  }, [playing, startTick, positionTick, pxPerTick])
+  }, [playing, startTick, positionTick, pxPerTick, scrollLeft])
 
   function zoomButton(factor: number) {
     const scroller = scrollerRef.current
     if (!scroller) return
-    applyZoom(zoomAt(pxRef.current, factor, scroller.clientWidth / 2, scroller.scrollLeft))
+    applyZoom(zoomAt(pxRef.current, factor, scroller.clientWidth / 2, pendingScroll.current?.left ?? scroller.scrollLeft))
   }
 
   // ---------- 키보드: C 자르기, Esc 선택, Delete 삭제, Ctrl+B 복제 ----------
@@ -332,11 +372,12 @@ export function Playlist(props: Props) {
   }
 
   function hitAt(x: number, y: number) {
-    const hit = hitTest(x, y, tracks, stemsById, tempo.bpm, pxPerTick, scrollLeft)
+    const hit = hitTest(x, y, tracks, stemsById, tempo.bpm, pxPerTick, scrollLeft, trackHeight)
     return hit && hit.clip.id > 0 ? hit : null // 저장 중인 임시 클립은 아직 잡을 수 없다
   }
 
-  const trackAt = (y: number) => tracks[Math.min(Math.max(trackIndexAtY(y), 0), tracks.length - 1)]
+  const trackAt = (y: number) =>
+    tracks[Math.min(Math.max(trackIndexAtY(y, trackHeight), 0), tracks.length - 1)]
 
   function onPointerDown(e: PointerEvent<HTMLCanvasElement>) {
     // 휠 클릭 드래그: 화면 끌어서 이동 (FL Studio와 같음)
@@ -495,7 +536,7 @@ export function Playlist(props: Props) {
       const n = e.dataTransfer.items.length
       return { kind: 'files', tick, trackIndex: null, label: n > 1 ? `새 트랙 ${n}개` : '새 트랙' }
     }
-    const index = trackIndexAtY(y)
+    const index = trackIndexAtY(y, trackHeight)
     const onTrack = index >= 0 && index < tracks.length
     return {
       kind: 'stem',
@@ -566,7 +607,7 @@ export function Playlist(props: Props) {
           </button>
         </div>
         <span className="hint">
-          휠 위아래 · Shift+휠 좌우 · 휠 클릭 드래그 이동 · Ctrl+휠 줌 · Shift+드래그 복제 · 우클릭 삭제
+          휠 위아래 · Shift+휠 좌우 · Ctrl+휠 가로 줌 · Alt+휠 세로 줌 · 휠 클릭 드래그 이동 · 우클릭 삭제
         </span>
       </div>
 
@@ -580,7 +621,7 @@ export function Playlist(props: Props) {
                 <TrackHeader
                   key={track.id}
                   track={track}
-                  height={TRACK_HEIGHT}
+                  height={trackHeight}
                   silencedBySolo={anySolo && !track.solo}
                   onChange={(patch) => props.onTrackChange(track, patch)}
                 />
@@ -589,35 +630,43 @@ export function Playlist(props: Props) {
           </div>
         </div>
 
+        {/* 스크롤바만 담당하는 층(아래)과, 보이는 영역만 그리는 캔버스(위)를 겹쳐 둔다.
+            캔버스는 스크롤바를 가리지 않도록 스크롤바를 뺀 크기로 그린다 */}
         <div
-          ref={scrollerRef}
-          className={`playlist-scroller ${dropGuide ? 'drop-active' : ''}`}
-          onScroll={(e) => {
-            setScrollLeft(e.currentTarget.scrollLeft)
-            setScrollTop(e.currentTarget.scrollTop)
-          }}
+          ref={viewportRef}
+          className={`playlist-viewport ${dropGuide ? 'drop-active' : ''}`}
           onDragOver={onDragOver}
           onDragLeave={onDragLeave}
           onDrop={onDrop}
         >
-          {/* 캔버스는 보이는 크기만큼만 그리고 제자리에 고정(sticky).
-              바깥 div가 전체 내용 크기를 차지해서, 스크롤바가 항상 플레이리스트 창 가장자리에 붙는다 */}
-          <div className="playlist-spacer" style={{ width: contentWidth, height: fullHeight }}>
-            <canvas
-              ref={canvasRef}
-              className="playlist-canvas"
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerCancel}
-              onPointerLeave={() => setSliceGuide(null)}
-              onMouseDown={(e) => {
-                if (e.button === 1) e.preventDefault() // 윈도우의 휠 클릭 자동 스크롤 아이콘 막기
-              }}
-              onContextMenu={onContextMenu}
-            />
-            <div ref={playheadRef} className={`playhead ${playing ? 'playing' : ''}`} style={{ height: fullHeight }} />
+          <div
+            ref={scrollerRef}
+            className="playlist-scroller"
+            onScroll={(e) => {
+              setScrollLeft(e.currentTarget.scrollLeft)
+              setScrollTop(e.currentTarget.scrollTop)
+            }}
+          >
+            <div style={{ width: contentWidth, height: fullHeight }} />
           </div>
+          <canvas
+            ref={canvasRef}
+            className="playlist-canvas"
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerCancel}
+            onPointerLeave={() => setSliceGuide(null)}
+            onMouseDown={(e) => {
+              if (e.button === 1) e.preventDefault() // 윈도우의 휠 클릭 자동 스크롤 아이콘 막기
+            }}
+            onContextMenu={onContextMenu}
+          />
+          <div
+            ref={playheadRef}
+            className={`playhead ${playing ? 'playing' : ''}`}
+            style={{ height: view.height }}
+          />
         </div>
       </div>
     </section>

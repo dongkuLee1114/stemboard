@@ -3,7 +3,9 @@ import type { Clip, Stem, Track } from '../api'
 import { PPQ, type Tempo } from './time'
 import {
   MAX_PX_PER_TICK,
+  MAX_TRACK_HEIGHT,
   MIN_PX_PER_TICK,
+  MIN_TRACK_HEIGHT,
   RULER_HEIGHT,
   TRACK_HEIGHT,
   contentHeight,
@@ -15,6 +17,7 @@ import {
   wheelToScroll,
   xToTick,
   zoomAt,
+  zoomTracksAt,
   type WheelLike,
 } from './view'
 
@@ -151,5 +154,28 @@ describe('휠 → 스크롤', () => {
 
   it('줄 단위 휠(Firefox)은 픽셀로 바꾼다', () => {
     expect(wheelToScroll(wheel({ deltaY: 3, deltaMode: 1 }))).toEqual({ dx: 0, dy: 48 })
+  })
+})
+
+describe('세로 확대/축소 (트랙 높이)', () => {
+  it('트랙 높이에 따라 트랙 번호가 바뀐다', () => {
+    expect(trackIndexAtY(RULER_HEIGHT + 100, 40)).toBe(2)
+    expect(contentHeight(3, 40)).toBe(RULER_HEIGHT + 160)
+  })
+
+  it('마우스 아래의 트랙 위치는 확대 후에도 그대로', () => {
+    const anchorY = RULER_HEIGHT + 150
+    const before = { h: 72, top: 100 }
+    const pos = (150 + before.top) / before.h // 트랙 3.47번째 쯤
+
+    const after = zoomTracksAt(before.h, 1.5, anchorY, before.top)
+    expect(after.trackHeight).toBe(108)
+    expect((150 + after.scrollTop) / after.trackHeight).toBeCloseTo(pos, 5)
+  })
+
+  it('최소/최대 높이를 넘지 않고, 스크롤은 0 아래로 안 간다', () => {
+    expect(zoomTracksAt(MIN_TRACK_HEIGHT, 0.5, 200, 0).trackHeight).toBe(MIN_TRACK_HEIGHT)
+    expect(zoomTracksAt(MAX_TRACK_HEIGHT, 2, 200, 0).trackHeight).toBe(MAX_TRACK_HEIGHT)
+    expect(zoomTracksAt(72, 0.5, RULER_HEIGHT + 10, 0).scrollTop).toBe(0)
   })
 })
