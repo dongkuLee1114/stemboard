@@ -75,10 +75,28 @@ async function errorMessage(res: Response): Promise<string> {
   return `요청 실패 (${res.status})`
 }
 
-/** 응답이 실패면 ApiError를 던지고, 성공이면 JSON을 돌려준다 */
+/** 응답이 실패면 ApiError를 던지고, 성공이면 JSON을 돌려준다 (204 No Content면 undefined) */
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init)
+  const method = init?.method ?? 'GET'
+  let res: Response
+  try {
+    res = await fetch(url, init)
+  } catch {
+    // 연결 자체가 안 됨 (백엔드 재시작 중이거나 꺼져 있음)
+    if (method === 'GET') {
+      // 조회는 몇 번 해도 결과가 같으니 잠깐 기다렸다 한 번 더 시도
+      await new Promise((r) => setTimeout(r, 800))
+      try {
+        res = await fetch(url, init)
+      } catch {
+        throw new ApiError(0, '서버에 연결하지 못했습니다. 백엔드 서버가 켜져 있는지 확인해주세요')
+      }
+    } else {
+      throw new ApiError(0, '서버에 연결하지 못해 저장되지 않았습니다. 잠시 후 다시 시도해주세요')
+    }
+  }
   if (!res.ok) throw new ApiError(res.status, await errorMessage(res))
+  if (res.status === 204) return undefined as T
   return res.json()
 }
 
@@ -92,6 +110,11 @@ export const createProject = (name: string, bpm = 120) =>
 
 export const getProject = (id: number) => request<ProjectDetail>(`/api/projects/${id}`)
 
+export type ProjectPatch = Partial<Pick<Project, 'name' | 'bpm' | 'time_sig_num' | 'time_sig_den'>>
+
+export const updateProject = (id: number, patch: ProjectPatch) =>
+  request<Project>(`/api/projects/${id}`, { method: 'PATCH', ...json(patch) })
+
 export function uploadStem(projectId: number, file: File, plan: Plan): Promise<Stem> {
   const form = new FormData()
   form.append('file', file)
@@ -103,3 +126,45 @@ export function uploadStem(projectId: number, file: File, plan: Plan): Promise<S
 }
 
 export const stemAudioUrl = (id: number) => `/api/stems/${id}/audio`
+
+export interface Peaks {
+  samplesPerPeak: number
+  /** [min0, max0, min1, max1, ...] (-127 ~ 127) */
+  data: Int8Array
+}
+
+/** 파형 그리기용 피크 데이터 (서버가 미리 계산해 둔 작은 바이너리) */
+export async function fetchPeaks(stemId: number): Promise<Peaks> {
+  const res = await fetch(`/api/stems/${stemId}/peaks`)
+  if (!res.ok) throw new ApiError(res.status, await errorMessage(res))
+  return {
+    samplesPerPeak: Number(res.headers.get('X-Samples-Per-Peak')),
+    data: new Int8Array(await res.arrayBuffer()),
+  }
+}
+
+// ---------- 트랙 · 클립 ----------
+
+export const createTrack = (projectId: number, name?: string) =>
+  request<Track>(`/api/projects/${projectId}/tracks`, { method: 'POST', ...json(name ? { name } : {}) })
+
+export type TrackPatch = Partial<Pick<Track, 'name' | 'position' | 'gain_db' | 'pan' | 'muted' | 'solo'>>
+
+export const updateTrack = (trackId: number, patch: TrackPatch) =>
+  request<Track>(`/api/tracks/${trackId}`, { method: 'PATCH', ...json(patch) })
+
+export type NewClip = Pick<Clip, 'stem_id' | 'start_tick'> &
+  Partial<Pick<Clip, 'offset_frames' | 'length_frames' | 'stretch_mode'>>
+
+export const createClip = (trackId: number, body: NewClip) =>
+  request<Clip>(`/api/tracks/${trackId}/clips`, { method: 'POST', ...json(body) })
+
+export type ClipPatch = Partial<
+  Pick<Clip, 'track_id' | 'start_tick' | 'offset_frames' | 'length_frames' | 'stretch_mode'>
+>
+
+export const updateClip = (clipId: number, patch: ClipPatch) =>
+  request<Clip>(`/api/clips/${clipId}`, { method: 'PATCH', ...json(patch) })
+
+export const deleteClip = (clipId: number) =>
+  request<void>(`/api/clips/${clipId}`, { method: 'DELETE' })

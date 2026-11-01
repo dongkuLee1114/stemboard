@@ -1,42 +1,55 @@
-.app {
-  width: 100%;
-  max-width: 720px;
-  margin: 0 auto;
-  padding: 32px 16px;
-  box-sizing: border-box;
-  text-align: left;
+.center {
+  display: grid;
+  place-items: center;
+  height: 100%;
 }
 
-.app-header {
+/* ---------- 전체 배치: 상단바 / (브라우저 | 플레이리스트) ---------- */
+.daw {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  height: 100%;
+}
+
+.topbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 16px;
-  margin-bottom: 24px;
+  padding: 8px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
 }
 
-.app-header h1 {
+.topbar h1 {
   margin: 0;
-  font-size: 28px;
-  color: var(--text-h);
+  font-size: 16px;
+  color: var(--accent);
+  letter-spacing: 0.02em;
 }
 
-/* ---------- 플랜 토글 ---------- */
+.project-name {
+  color: var(--text-h);
+  font-weight: 600;
+}
+
+.tempo {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
 .plan-toggle {
+  margin-left: auto;
   display: flex;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 6px;
   overflow: hidden;
 }
 
 .plan-toggle button {
-  padding: 6px 16px;
   border: none;
+  border-radius: 0;
   background: transparent;
   color: var(--text);
-  font: inherit;
-  font-size: 14px;
-  cursor: pointer;
 }
 
 .plan-toggle button.active {
@@ -45,25 +58,39 @@
   font-weight: 600;
 }
 
-/* ---------- 업로드 영역 ---------- */
+.workspace {
+  display: grid;
+  grid-template-columns: 260px 1fr;
+  min-height: 0; /* 안쪽 스크롤이 동작하려면 필요 */
+}
+
+/* ---------- 왼쪽: 스템 브라우저 ---------- */
+.browser {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
 .dropzone {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
-  padding: 40px 16px;
+  gap: 2px;
+  padding: 16px 8px;
   border: 2px dashed var(--border);
-  border-radius: 12px;
+  border-radius: 8px;
   cursor: pointer;
   text-align: center;
+  font-size: 12px;
   transition: border-color 0.15s, background 0.15s;
 }
 
 .dropzone strong {
   color: var(--text-h);
-}
-
-.dropzone span {
   font-size: 14px;
 }
 
@@ -73,45 +100,394 @@
   background: var(--accent-bg);
 }
 
-/* ---------- 업로드 목록 ---------- */
 .stem-list {
   list-style: none;
-  margin: 24px 0 0;
+  margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
+  gap: 6px;
+}
+
+.stem,
+.pending {
+  padding: 8px 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--border);
+  border-radius: 6px;
+}
+
+.stem-row {
+  display: flex;
+  align-items: center;
   gap: 8px;
 }
 
-.stem {
-  padding: 12px 16px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+.stem-row button {
+  padding: 2px 8px;
+  font-size: 12px;
 }
 
 .stem-name {
+  flex: 1;
+  min-width: 0;
   color: var(--text-h);
   font-weight: 600;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stem-meta {
-  margin-top: 2px;
-  font-size: 14px;
   font-family: var(--mono);
-}
-
-.stem.error {
-  border-color: #e5484d;
-}
-
-.stem.error .stem-meta {
-  color: #e5484d;
-  font-family: inherit;
+  font-size: 11px;
 }
 
 .stem audio {
   width: 100%;
-  height: 36px;
-  margin-top: 8px;
+  height: 28px;
+  margin-top: 6px;
+}
+
+.pending.error {
+  border-left-color: var(--danger);
+}
+
+.pending.error .stem-meta {
+  color: var(--danger);
+  font-family: inherit;
+}
+
+.link {
+  margin-top: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  text-decoration: underline;
+  font-size: 12px;
+}
+
+.empty {
+  margin: 8px 0;
+  text-align: center;
+  font-size: 12px;
+}
+
+/* ---------- 오른쪽: 플레이리스트 ---------- */
+.playlist {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-width: 0;
+  min-height: 0;
+}
+
+.playlist-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.playlist-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.zoom {
+  display: flex;
+  gap: 4px;
+}
+
+.zoom button {
+  width: 30px;
+  padding: 4px 0;
+}
+
+.hint {
+  margin-left: auto;
+  font-size: 12px;
+  text-align: right;
+}
+
+.playlist-body {
+  display: grid;
+  grid-template-columns: 176px 1fr;
+  min-height: 0;
+  overflow: hidden; /* 스크롤은 안쪽 .playlist-scroller 하나에서만 */
+}
+
+.track-headers {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+}
+
+.ruler-spacer {
+  flex: none;
+  background: var(--pl-ruler);
+  border-bottom: 1px solid var(--pl-grid-bar);
+  box-sizing: border-box;
+}
+
+.track-header-viewport {
+  flex: 1;
+  overflow: hidden;
+}
+
+.track-header {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--border);
+}
+
+.track-header.silent .track-name {
+  color: var(--text);
+}
+
+.track-name {
+  color: var(--text-h);
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.track-controls,
+.track-volume {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ms {
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--text);
+}
+
+.ms.mute.on {
+  background: #6b2c2e;
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.ms.solo.on {
+  background: #5b4a1c;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.track-header input[type='range'] {
+  flex: 1;
+  min-width: 0;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.pan-value,
+.vol-value {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 10px;
+  text-align: right;
+}
+
+.pan-value {
+  width: 26px;
+}
+
+.vol-value {
+  width: 50px;
+}
+
+.playlist-scroller {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.playlist-spacer {
+  position: relative;
+}
+
+/* 캔버스는 스크롤해도 보이는 영역에 붙어 있고, 스크롤 위치만큼 내용을 옮겨 그린다 */
+.playlist-canvas {
+  position: sticky;
+  top: 0;
+  left: 0;
+  display: block;
+}
+
+/* 스크롤바: 어두운 화면에서도 잘 보이고 잡기 쉽게 두껍게 (Chrome/Edge) */
+.playlist-scroller::-webkit-scrollbar {
+  width: 14px;
+  height: 14px;
+}
+
+.playlist-scroller::-webkit-scrollbar-track {
+  background: var(--panel);
+}
+
+.playlist-scroller::-webkit-scrollbar-thumb {
+  background: #4a4d5c;
+  border: 3px solid var(--panel);
+  border-radius: 7px;
+}
+
+.playlist-scroller::-webkit-scrollbar-thumb:hover {
+  background: var(--accent);
+}
+
+.playlist-scroller::-webkit-scrollbar-corner {
+  background: var(--panel);
+}
+
+/* ---------- 도구 선택 ---------- */
+.tools {
+  display: flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.tools button {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+}
+
+.tools button.active {
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.playlist-canvas {
+  touch-action: none; /* 터치 드래그가 스크롤로 바뀌지 않게 */
+}
+
+/* ---------- 저장 실패 알림 ---------- */
+.toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100% - 32px));
+  padding: 10px 16px;
+  background: var(--panel-2);
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  color: var(--text-h);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  cursor: pointer;
+}
+
+/* ---------- BPM 입력 ---------- */
+.bpm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.bpm input {
+  width: 72px;
+  padding: 3px 6px;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  text-align: right;
+}
+
+.bpm input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.uploading {
+  font-size: 12px;
+  color: var(--accent);
+}
+
+/* ---------- 끌어다 놓기 ---------- */
+.stem[draggable='true'] {
+  cursor: grab;
+}
+
+.playlist-scroller.drop-active {
+  outline: 2px dashed var(--accent-border);
+  outline-offset: -2px;
+}
+
+.pending-actions {
+  display: flex;
+  gap: 12px;
+}
+
+/* ---------- 재생 ---------- */
+.transport {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.transport .play {
+  width: 34px;
+  height: 28px;
+  padding: 0;
+  font-size: 14px;
+}
+
+.transport .play.playing {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.position {
+  min-width: 112px;
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--text-h);
+}
+
+/* 재생 위치 선: 캔버스 위에 얹은 얇은 선. 마우스 조작은 아래 캔버스로 그대로 통과 */
+.playhead {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.45);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.playhead.playing {
+  background: #7ee08a;
+  box-shadow: 0 0 4px rgba(126, 224, 138, 0.6);
 }

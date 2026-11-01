@@ -1,93 +1,380 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
-import { ApiError, createProject, getProject, stemAudioUrl, uploadStem, type Plan, type Stem } from './api'
-import { loadProjectId, saveProjectId } from './currentProject'
-import { formatBitDepth, formatChannels, formatDuration, formatSampleRate, formatSize } from './format'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import {
+  createClip,
+  createTrack,
+  deleteClip,
+  getProject,
+  updateClip,
+  updateProject,
+  updateTrack,
+  uploadStem,
+  type Clip,
+  type ClipPatch,
+  type Plan,
+  type ProjectDetail,
+  type Stem,
+  type Track,
+  type TrackPatch,
+} from './api'
+import { AudioEngine } from './audio/engine'
+import { BpmInput } from './components/BpmInput'
+import { Playlist } from './components/Playlist'
+import { StemBrowser } from './components/StemBrowser'
+import { Transport } from './components/Transport'
+import { loadCurrentProject } from './currentProject'
+import { clipEndTick, snapUp, type SplitResult } from './timeline/edit'
+import { removeClip, upsertClip, type ClipFields } from './timeline/preview'
+import { ticksPerBar, type Grid, type Tempo } from './timeline/time'
 import './App.css'
 
-type Entry =
-  | { key: number; filename: string; status: 'uploading' }
-  | { key: number; filename: string; status: 'done'; stem: Stem }
-  | { key: number; filename: string; status: 'error'; message: string }
-
+/** 프로젝트를 불러올 때까지 기다렸다가 작업 화면을 보여준다 */
 function App() {
-  const [plan, setPlan] = useState<Plan>('free')
-  const [entries, setEntries] = useState<Entry[]>([])
-  const [dragging, setDragging] = useState(false)
-  const nextKey = useRef(0)
-  const projectId = useRef<number | null>(loadProjectId())
+  const [project, setProject] = useState<ProjectDetail | null>(null)
+  const [error, setError] = useState<string | null>(null)
 
-  // 이전에 쓰던 프로젝트가 있으면 그 스템 목록을 불러온다 (새로고침해도 목록 유지)
   useEffect(() => {
-    const id = projectId.current
-    if (id === null) return
-    let cancelled = false // 개발 모드에서 effect가 두 번 실행돼도 목록이 중복되지 않게
-
-    getProject(id)
-      .then((project) => {
-        if (cancelled) return
-        const loaded: Entry[] = project.stems
-          .toReversed() // 최신 업로드가 위로
-          .map((stem) => ({ key: nextKey.current++, filename: stem.original_filename, status: 'done', stem }))
-        // 불러오는 사이에 시작된 업로드가 있을 수 있으니, 덮어쓰지 않고 뒤에 붙인다
-        setEntries((prev) => [...prev, ...loaded])
+    let cancelled = false
+    loadCurrentProject()
+      .then((p) => {
+        if (!cancelled) setProject(p)
       })
       .catch((err) => {
-        // 프로젝트가 지워졌으면 기억을 지우고, 다음 업로드 때 새로 만든다
-        if (err instanceof ApiError && err.status === 404) {
-          projectId.current = null
-          saveProjectId(null)
-        }
+        if (!cancelled) setError(err instanceof Error ? err.message : '프로젝트를 불러오지 못했습니다')
       })
-
     return () => {
       cancelled = true
     }
   }, [])
 
-  /** 프로젝트가 없으면 첫 업로드 때 만든다 */
-  async function ensureProject(): Promise<number> {
-    if (projectId.current === null) {
-      const project = await createProject('My Project')
-      projectId.current = project.id
-      saveProjectId(project.id)
+  if (error) return <main className="center">서버에 연결할 수 없습니다: {error}</main>
+  if (!project) return <main className="center">불러오는 중…</main>
+  return <Workspace project={project} setProject={setProject} />
+}
+
+/** 글자를 입력하는 칸에 포커스가 있으면 단축키를 쓰지 않는다 */
+const isTyping = (target: EventTarget | null) =>
+  target instanceof HTMLElement && target.closest('input:not([type=range]), select, textarea') !== null
+
+interface WorkspaceProps {
+  project: ProjectDetail
+  setProject: Dispatch<SetStateAction<ProjectDetail | null>>
+}
+
+function Workspace({ project, setProject }: WorkspaceProps) {
+  const [toast, setToast] = useState<string | null>(null)
+  const [plan, setPlan] = useState<Plan>('free')
+  const [grid, setGrid] = useState<Grid>('beat')
+  const [uploading, setUploading] = useState<{ done: number; total: number } | null>(null)
+  const tempId = useRef(-2) // 저장 전 임시 클립 id (-1은 드래그 미리보기용)
+
+  // ---- 재생 ----
+  const [engine] = useState(() => new AudioEngine())
+  const [playing, setPlaying] = useState(false)
+  const [loadingAudio, setLoadingAudio] = useState(false)
+  const [startTick, setStartTick] = useState(0)
+  const positionTick = useCallback(() => engine.positionTick(), [engine])
+
+  const tempo: Tempo = useMemo(
+    () => ({ bpm: project.bpm, timeSigNum: project.time_sig_num, timeSigDen: project.time_sig_den }),
+    [project.bpm, project.time_sig_num, project.time_sig_den],
+  )
+
+  // 놓을 곳이 아닌 데에 파일을 떨어뜨리면 브라우저가 그 파일을 열어버린다. 그걸 막는다
+  useEffect(() => {
+    const stop = (e: DragEvent) => e.preventDefault()
+    window.addEventListener('dragover', stop)
+    window.addEventListener('drop', stop)
+    return () => {
+      window.removeEventListener('dragover', stop)
+      window.removeEventListener('drop', stop)
     }
-    return projectId.current
+  }, [])
+
+  // 알림은 4초 뒤 자동으로 사라진다
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(null), 4000)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  // ---------- 재생 ----------
+
+  async function playFrom(tick: number) {
+    setLoadingAudio(true)
+    try {
+      const started = await engine.play(project.tracks, project.stems, project.bpm, tick)
+      if (started) setPlaying(true)
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : '재생하지 못했습니다')
+      engine.stop(tick)
+      setPlaying(false)
+    } finally {
+      setLoadingAudio(false)
+    }
   }
 
-  const replace = (next: Entry) =>
-    setEntries((prev) => prev.map((e) => (e.key === next.key ? next : e)))
+  /** 스페이스바 / 재생 버튼: 재생 ↔ 정지. 정지하면 시작 위치로 돌아간다 (FL과 같음) */
+  function togglePlay() {
+    if (playing || loadingAudio) {
+      engine.stop(startTick)
+      setPlaying(false)
+      setLoadingAudio(false)
+    } else {
+      void playFrom(startTick)
+    }
+  }
 
-  async function handleFiles(files: FileList | null) {
-    if (!files) return
-    // 여러 파일을 고르면 하나씩 순서대로 올린다 (서버·브라우저 부담을 줄이기 위해)
-    for (const file of Array.from(files)) {
-      const key = nextKey.current++
-      const filename = file.name
-      setEntries((prev) => [{ key, filename, status: 'uploading' }, ...prev])
+  /** 눈금자 클릭: 시작 위치를 옮기고, 재생 중이면 그 자리부터 바로 이어서 */
+  function seek(tick: number) {
+    setStartTick(tick)
+    if (playing) void playFrom(tick)
+  }
+
+  // 스페이스바. 버튼에 포커스가 있어도 '그 버튼 누르기'가 아니라 재생이 되도록 기본 동작을 막는다
+  const onSpace = useEffectEvent(() => togglePlay())
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || isTyping(e.target)) return
+      e.preventDefault()
+      if (!e.repeat) onSpace()
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && !isTyping(e.target)) e.preventDefault()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+    }
+  }, [])
+
+  // 브라우저는 사용자가 처음 클릭/키를 누를 때 오디오를 켤 수 있다. 그때 스템을 미리 받아둔다
+  const unlockAudio = useEffectEvent(() => {
+    engine.context()
+    engine.preload(project.stems)
+  })
+  useEffect(() => {
+    const unlock = () => unlockAudio()
+    window.addEventListener('pointerdown', unlock, { once: true })
+    window.addEventListener('keydown', unlock, { once: true })
+    return () => {
+      window.removeEventListener('pointerdown', unlock)
+      window.removeEventListener('keydown', unlock)
+    }
+  }, [])
+
+  // 새로 올라온 스템도 미리 받아둔다
+  useEffect(() => {
+    engine.preload(project.stems)
+  }, [engine, project.stems])
+
+  // 볼륨·팬·뮤트·솔로는 재생을 멈추지 않고 바로 반영
+  useEffect(() => {
+    engine.setMix(project.tracks)
+  }, [engine, project.tracks])
+
+  // 재생 중에 클립 배치나 BPM이 바뀌면, 지금 위치에서 다시 예약해서 바뀐 내용을 들려준다
+  const arrangement = useMemo(
+    () =>
+      JSON.stringify([
+        project.bpm,
+        project.tracks.map((t) => [
+          t.id,
+          t.clips.map((c) => [c.id, c.stem_id, c.start_tick, c.offset_frames, c.length_frames, c.stretch_mode]),
+        ]),
+      ]),
+    [project.bpm, project.tracks],
+  )
+  const rescheduleIfPlaying = useEffectEvent(() => {
+    engine.reschedule(project.tracks, project.stems, project.bpm).catch((err) => {
+      setToast(err instanceof Error ? err.message : '재생하지 못했습니다')
+      engine.stop(startTick)
+      setPlaying(false)
+    })
+  })
+  useEffect(() => {
+    rescheduleIfPlaying()
+  }, [arrangement])
+
+  // 화면을 떠나면 소리도 끈다
+  useEffect(() => () => engine.stop(), [engine])
+
+  // ---------- 트랙 믹서 ----------
+
+  // 슬라이더는 드래그하는 동안 값이 계속 바뀌므로, 소리·화면은 바로 바꾸고 저장은 잠깐 모아서 한 번에
+  const pendingTrackSaves = useRef(new Map<number, { patch: TrackPatch; timer: number }>())
+
+  function changeTrack(track: Track, patch: TrackPatch) {
+    setTracks((ts) => ts.map((t) => (t.id === track.id ? { ...t, ...patch } : t)))
+    const pending = pendingTrackSaves.current
+    const entry = pending.get(track.id) ?? { patch: {}, timer: 0 }
+    clearTimeout(entry.timer)
+    entry.patch = { ...entry.patch, ...patch }
+    entry.timer = window.setTimeout(async () => {
+      pending.delete(track.id)
       try {
-        const stem = await uploadStem(await ensureProject(), file, plan)
-        replace({ key, filename, status: 'done', stem })
+        await updateTrack(track.id, entry.patch)
       } catch (err) {
-        const message = err instanceof Error ? err.message : '알 수 없는 오류'
-        replace({ key, filename, status: 'error', message })
+        await resync(err)
       }
-    }
-  }
-  function onDrop(e: DragEvent) {
-    e.preventDefault()
-    setDragging(false)
-    void handleFiles(e.dataTransfer.files)
+    }, 250)
+    pending.set(track.id, entry)
   }
 
-  function onPick(e: ChangeEvent<HTMLInputElement>) {
-    void handleFiles(e.target.files)
-    e.target.value = '' // 같은 파일을 다시 골라도 동작하도록 초기화
+  // ---------- 편집 ----------
+
+  const update = (fn: (p: ProjectDetail) => ProjectDetail) => setProject((prev) => (prev ? fn(prev) : prev))
+  const setTracks = (fn: (tracks: Track[]) => Track[]) => update((p) => ({ ...p, tracks: fn(p.tracks) }))
+
+  /**
+   * 화면은 바로 바꾸고(낙관적 업데이트) 서버 저장은 뒤에서 한다.
+   * 저장이 실패하면 알림을 띄우고 서버의 실제 상태로 화면을 되돌린다.
+   */
+  async function resync(err: unknown) {
+    setToast(err instanceof Error ? err.message : '저장하지 못했습니다')
+    try {
+      setProject(await getProject(project.id))
+    } catch {
+      // 서버가 아예 안 되면 다음 조작 때 다시 시도
+    }
+  }
+
+  async function addTrack(name?: string): Promise<Track> {
+    const track = await createTrack(project.id, name?.slice(0, 100))
+    setTracks((t) => [...t, track])
+    return track
+  }
+
+  async function changeBpm(bpm: number) {
+    update((p) => ({ ...p, bpm }))
+    try {
+      await updateProject(project.id, { bpm })
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  const wholeClip = (stem: Stem, start_tick: number): ClipFields => ({
+    stem_id: stem.id,
+    start_tick,
+    offset_frames: 0,
+    length_frames: stem.frames,
+    stretch_mode: 'none',
+  })
+
+  /**
+   * 플레이리스트에 파일 여러 개를 놓으면: 이름순으로 하나씩 올리고,
+   * 파일마다 트랙을 새로 만들어 같은 위치에 나란히 놓는다 (멀티트랙 스템 정렬)
+   */
+  async function dropFiles(files: File[], tick: number) {
+    const sorted = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+    setUploading({ done: 0, total: sorted.length })
+    for (const [i, file] of sorted.entries()) {
+      try {
+        const stem = await uploadStem(project.id, file, plan)
+        update((p) => ({ ...p, stems: [...p.stems, stem] }))
+        const track = await addTrack(file.name.replace(/\.[^.]+$/, '')) // 확장자 뺀 파일명을 트랙 이름으로
+        await createClipAction(track.id, wholeClip(stem, tick))
+      } catch (err) {
+        setToast(`${file.name}: ${err instanceof Error ? err.message : '업로드 실패'}`)
+      }
+      setUploading({ done: i + 1, total: sorted.length })
+    }
+    setUploading(null)
+  }
+
+  /** 왼쪽 목록의 스템을 놓으면: 트랙 위면 그 트랙에, 빈 곳이면 새 트랙에 */
+  async function dropStem(stemId: number, trackIndex: number | null, tick: number) {
+    const stem = project.stems.find((s) => s.id === stemId)
+    if (!stem) return
+    try {
+      const track =
+        trackIndex !== null ? project.tracks[trackIndex] : await addTrack(stem.original_filename.replace(/\.[^.]+$/, ''))
+      await createClipAction(track.id, wholeClip(stem, tick))
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  /** 스템을 첫 번째 트랙의 맨 끝(다음 마디)에 놓는다. 트랙이 없으면 만든다 */
+  async function placeStem(stem: Stem) {
+    const track = project.tracks[0] ?? (await addTrack())
+    const stems = new Map(project.stems.map((s) => [s.id, s]))
+    let end = 0
+    for (const c of track.clips) {
+      const s = stems.get(c.stem_id)
+      if (s) end = Math.max(end, clipEndTick(c, s, tempo.bpm))
+    }
+    await createClipAction(track.id, wholeClip(stem, snapUp(end, ticksPerBar(tempo))))
+  }
+
+  async function updateClipAction(clip: Clip, patch: ClipPatch) {
+    setTracks((t) => upsertClip(t, { ...clip, ...patch }))
+    try {
+      const saved = await updateClip(clip.id, patch)
+      setTracks((t) => upsertClip(t, saved))
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  async function createClipAction(trackId: number, fields: ClipFields) {
+    const temp: Clip = { ...fields, id: tempId.current--, track_id: trackId }
+    setTracks((t) => upsertClip(t, temp))
+    try {
+      const saved = await createClip(trackId, fields)
+      setTracks((t) => upsertClip(removeClip(t, temp.id), saved))
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  async function deleteClipAction(clip: Clip) {
+    setTracks((t) => removeClip(t, clip.id))
+    try {
+      await deleteClip(clip.id)
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  /** 자르기 = 앞 조각 길이 줄이기 + 뒤 조각 새로 만들기 */
+  async function splitClipAction(clip: Clip, result: SplitResult) {
+    const temp: Clip = { ...result.right, id: tempId.current--, track_id: clip.track_id }
+    setTracks((t) => upsertClip(upsertClip(t, { ...clip, ...result.left }), temp))
+    try {
+      const left = await updateClip(clip.id, result.left)
+      const right = await createClip(clip.track_id, result.right)
+      setTracks((t) => upsertClip(upsertClip(removeClip(t, temp.id), left), right))
+    } catch (err) {
+      await resync(err)
+    }
   }
 
   return (
-    <main className="app">
-      <header className="app-header">
+    <div className="daw">
+      <header className="topbar">
         <h1>web-daw</h1>
+        <span className="project-name">{project.name}</span>
+        {/* key: 서버 값이 바뀌면(되돌리기 등) 입력칸도 새 값으로 다시 시작 */}
+        <Transport
+          playing={playing}
+          loading={loadingAudio}
+          tempo={tempo}
+          startTick={startTick}
+          positionTick={positionTick}
+          onToggle={togglePlay}
+        />
+        <BpmInput key={project.bpm} value={project.bpm} onCommit={(bpm) => void changeBpm(bpm)} />
+        <span className="tempo">
+          {project.time_sig_num}/{project.time_sig_den}
+        </span>
+        {uploading && (
+          <span className="uploading">
+            업로드 중 {uploading.done}/{uploading.total}
+          </span>
+        )}
         <div className="plan-toggle" role="radiogroup" aria-label="플랜">
           {(['free', 'pro'] as const).map((p) => (
             <button
@@ -103,47 +390,41 @@ function App() {
         </div>
       </header>
 
-      <label
-        className={`dropzone ${dragging ? 'dragging' : ''}`}
-        onDragOver={(e) => {
-          e.preventDefault()
-          setDragging(true)
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={onDrop}
-      >
-        <input type="file" accept=".wav,audio/wav" multiple onChange={onPick} hidden />
-        <strong>WAV 파일을 끌어다 놓거나 클릭해서 선택</strong>
-        <span>
-          {plan === 'free'
-            ? 'Free: 44.1kHz · 16/24-bit WAV'
-            : 'Pro: 최대 192kHz · 32-bit float까지'}
-        </span>
-      </label>
+      <div className="workspace">
+        <StemBrowser
+          projectId={project.id}
+          stems={project.stems}
+          plan={plan}
+          onUploaded={(stem) => update((p) => ({ ...p, stems: [...p.stems, stem] }))}
+          onPlace={(stem) => void placeStem(stem)}
+        />
+        <Playlist
+          tracks={project.tracks}
+          stems={project.stems}
+          tempo={tempo}
+          grid={grid}
+          onGridChange={setGrid}
+          onAddTrack={() => void addTrack()}
+          onUpdateClip={(clip, patch) => void updateClipAction(clip, patch)}
+          onCreateClip={(trackId, fields) => void createClipAction(trackId, fields)}
+          onDeleteClip={(clip) => void deleteClipAction(clip)}
+          onSplitClip={(clip, result) => void splitClipAction(clip, result)}
+          onDropFiles={(files, tick) => void dropFiles(files, tick)}
+          onDropStem={(stemId, trackIndex, tick) => void dropStem(stemId, trackIndex, tick)}
+          onTrackChange={changeTrack}
+          playing={playing}
+          startTick={startTick}
+          positionTick={positionTick}
+          onSeek={seek}
+        />
+      </div>
 
-      <ul className="stem-list">
-        {entries.map((entry) => (
-          <li key={entry.key} className={`stem ${entry.status}`}>
-            <div className="stem-name">{entry.filename}</div>
-
-            {entry.status === 'uploading' && <div className="stem-meta">업로드 중…</div>}
-
-            {entry.status === 'error' && <div className="stem-meta">{entry.message}</div>}
-
-            {entry.status === 'done' && (
-              <>
-                <div className="stem-meta">
-                  {formatSampleRate(entry.stem.sample_rate)} · {formatBitDepth(entry.stem.subtype)} ·{' '}
-                  {formatChannels(entry.stem.channels)} · {formatDuration(entry.stem.duration_sec)} ·{' '}
-                  {formatSize(entry.stem.size_bytes)}
-                </div>
-                <audio controls preload="none" src={stemAudioUrl(entry.stem.id)} />
-              </>
-            )}
-          </li>
-        ))}
-      </ul>
-    </main>
+      {toast && (
+        <div className="toast" role="alert" onClick={() => setToast(null)}>
+          {toast}
+        </div>
+      )}
+    </div>
   )
 }
 

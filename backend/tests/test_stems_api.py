@@ -89,14 +89,14 @@ def test_same_file_stored_once(client, project, storage):
     b = upload(client, project["id"], data, name="b.wav").json()
 
     assert a["id"] != b["id"]  # 레코드는 2개
-    files = [p for p in storage.root.rglob("*") if p.is_file()]
+    files = list(storage.root.glob("stems/*/*.wav"))  # 오디오 파일만 (피크 파일 제외)
     assert len(files) == 1  # 실제 파일은 1개
 
 
 def test_different_files_stored_separately(client, project, storage):
     upload(client, project["id"], wav_bytes(value=0.1))
     upload(client, project["id"], wav_bytes(value=0.2))
-    files = [p for p in storage.root.rglob("*") if p.is_file()]
+    files = list(storage.root.glob("stems/*/*.wav"))  # 오디오 파일만 (피크 파일 제외)
     assert len(files) == 2
 
 
@@ -136,3 +136,47 @@ def test_download_audio_roundtrip(client, project):
 def test_filename_strips_path(client, project):
     res = upload(client, project["id"], wav_bytes(), name="C:\\Users\\me\\Desktop\\snare.wav")
     assert res.json()["original_filename"] == "snare.wav"
+
+
+# ---------- 파형 피크 ----------
+
+def test_peaks_endpoint(client, project):
+    stem = upload(client, project["id"], wav_bytes(seconds=0.5, value=0.5)).json()
+    res = client.get(f"/api/stems/{stem['id']}/peaks")
+    assert res.status_code == 200
+    assert res.headers["content-type"] == "application/octet-stream"
+    spp = int(res.headers["x-samples-per-peak"])
+    assert len(res.content) == 2 * -(-stem["frames"] // spp)  # 피크마다 [min, max] 2바이트
+    assert max(res.content) == 64  # 0.5 * 127 = 63.5 → 64 (부호 없는 바이트로 읽어도 양수 구간은 같음)
+
+
+def test_peaks_are_made_once_per_content(client, project, storage):
+    data = wav_bytes(value=0.3)
+    upload(client, project["id"], data, name="a.wav")
+    upload(client, project["id"], data, name="b.wav")
+    assert len(list(storage.root.glob("peaks/*/*.peaks"))) == 1
+
+
+def test_peaks_created_lazily_for_old_stems(client, project, storage):
+    stem = upload(client, project["id"], wav_bytes()).json()
+    for f in storage.root.glob("peaks/*/*.peaks"):
+        f.unlink()  # 피크 기능 이전에 올라온 스템인 척
+    assert client.get(f"/api/stems/{stem['id']}/peaks").status_code == 200
+    assert len(list(storage.root.glob("peaks/*/*.peaks"))) == 1
+
+
+def test_peaks_missing_stem(client):
+    assert client.get("/api/stems/999999/peaks").status_code == 404
+
+
+def test_iter_chunks_reads_in_large_blocks_and_closes():
+    import io as _io
+
+    from app.routers.stems import iter_chunks
+
+    data = b"\n".join([b"x"] * 100_000)  # 줄바꿈이 아주 많은 데이터
+    f = _io.BytesIO(data)
+    chunks = list(iter_chunks(f, chunk_size=64 * 1024))
+    assert b"".join(chunks) == data
+    assert len(chunks) == -(-len(data) // (64 * 1024))  # 줄 단위가 아니라 블록 단위
+    assert f.closed

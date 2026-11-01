@@ -166,7 +166,7 @@ def test_many_clips_share_one_stem_file(client, project, track, stem, storage):
     clips = project_detail(client, project["id"])["tracks"][0]["clips"]
     assert len(clips) == 16
     assert [c["start_tick"] for c in clips] == [i * 3840 for i in range(16)]  # 시간순 정렬
-    assert len([p for p in storage.root.rglob("*") if p.is_file()]) == 1
+    assert len(list(storage.root.glob("stems/*/*.wav"))) == 1  # 오디오 파일만 (피크 파일 제외)
 
 
 # ---------- 클립 수정 · 삭제 ----------

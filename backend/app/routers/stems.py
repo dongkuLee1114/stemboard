@@ -1,7 +1,8 @@
+import io
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
@@ -9,6 +10,7 @@ from app.audio import InvalidAudioError, probe
 from app.db import get_db
 from app.deps import get_plan, get_storage
 from app.models import Clip, Stem, StretchMode
+from app.peaks import SAMPLES_PER_PEAK, compute_peaks, peaks_key
 from app.plans import Plan, PlanLimitError, check_upload
 from app.routers.projects import get_project_or_404
 from app.schemas import StemOut, StemUpdate
@@ -56,6 +58,10 @@ def upload_stem(
     data.seek(0)
     if not storage.exists(key):
         storage.save(key, data)
+
+    # 파형용 피크도 미리 만들어 둔다 (같은 내용이면 한 번만)
+    if not storage.exists(peaks_key(digest)):
+        storage.save(peaks_key(digest), io.BytesIO(compute_peaks(data)))
 
     # 4) DB에 정보 기록
     stem = Stem(
@@ -108,6 +114,17 @@ def update_stem(stem_id: int, body: StemUpdate, db: Session = Depends(get_db)):
     return stem
 
 
+def iter_chunks(file, chunk_size: int = 1024 * 1024):
+    """파일을 1MB씩 읽어 보낸다.
+
+    파일 객체를 그대로 StreamingResponse에 넘기면 '줄 단위'로 읽는데, 오디오 같은 바이너리는
+    줄바꿈 문자가 아무 데나 있어서 아주 잘게 쪼개져 전송이 몇 배 느려진다.
+    """
+    with file:
+        while chunk := file.read(chunk_size):
+            yield chunk
+
+
 @router.get("/stems/{stem_id}/audio")
 def read_stem_audio(
     stem_id: int,
@@ -122,7 +139,36 @@ def read_stem_audio(
     db.close()
 
     return StreamingResponse(
-        storage.open(key),
+        iter_chunks(storage.open(key)),
         media_type="audio/wav",
         headers={"Content-Length": str(size)},
+    )
+
+
+@router.get("/stems/{stem_id}/peaks")
+def read_stem_peaks(
+    stem_id: int,
+    db: Session = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+):
+    """파형 그리기용 피크 데이터 (int8 [min, max] 반복). 바이너리로 보낸다."""
+    stem = get_stem_or_404(stem_id, db)
+    audio_key, key = stem.storage_key, peaks_key(stem.sha256)
+    db.close()  # 아래 계산이 오래 걸릴 수 있어서 DB 연결을 먼저 돌려준다
+
+    # 피크 기능 이전에 올라온 스템은 처음 요청할 때 만들어 저장한다
+    if not storage.exists(key):
+        with storage.open(audio_key) as f:
+            storage.save(key, io.BytesIO(compute_peaks(f)))
+
+    with storage.open(key) as f:
+        data = f.read()
+    return Response(
+        data,
+        media_type="application/octet-stream",
+        headers={
+            "X-Samples-Per-Peak": str(SAMPLES_PER_PEAK),
+            # 스템 내용은 바뀌지 않으므로 브라우저가 오래 캐시해도 된다
+            "Cache-Control": "public, max-age=31536000, immutable",
+        },
     )
