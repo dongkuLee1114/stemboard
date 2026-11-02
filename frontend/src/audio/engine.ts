@@ -1,6 +1,6 @@
 import { stemAudioUrl, type Stem, type Track } from '../api'
 import { secondsToTicks } from '../timeline/time'
-import { hasSolo, planPlayback, trackGain, type ScheduledClip } from './schedule'
+import { planPlayback, trackGain, type ScheduledClip } from './schedule'
 
 interface TrackNodes {
   gain: GainNode
@@ -189,12 +189,11 @@ export class AudioEngine {
   /** 트랙 노드를 트랙 목록에 맞춘다: 새 트랙은 만들고, 지워진 트랙은 정리하고, 값은 갱신 */
   private syncTracks(tracks: Track[]) {
     const ctx = this.ctx!
-    const anySolo = hasSolo(tracks)
     const alive = new Set<number>()
 
     for (const track of tracks) {
       alive.add(track.id)
-      const volume = trackGain(track, anySolo)
+      const volume = trackGain(track)
       const nodes = this.trackNodes.get(track.id)
       if (!nodes) {
         // 새 트랙은 처음부터 정확한 값으로 (부드럽게 바꾸면 첫 소리가 잠깐 새어 나온다)

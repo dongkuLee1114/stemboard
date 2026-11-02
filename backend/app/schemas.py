@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# 1~999 BPM. 소수 BPM(예: 128.5)도 허용
+Bpm = Field(gt=0, le=999)
 TimeSigDen = Literal[1, 2, 4, 8, 16, 32]
 StretchModeName = Literal["none", "resample", "stretch"]
 
@@ -91,6 +93,28 @@ class ClipUpdate(BaseModel):
     stretch_mode: StretchModeName | None = None
 
 
+class ClipBatchCreate(ClipCreate):
+    track_id: int
+
+
+class ClipBatchUpdate(ClipUpdate):
+    id: int
+
+
+class ClipBatch(BaseModel):
+    """여러 클립을 한 번에 만들기·바꾸기·지우기 (여러 개 선택 편집, 자르기 등). 전부 되거나 전부 안 된다."""
+
+    create: list[ClipBatchCreate] = Field(default_factory=list)
+    update: list[ClipBatchUpdate] = Field(default_factory=list)
+    delete: list[int] = Field(default_factory=list)
+
+
+class ClipBatchResult(BaseModel):
+    created: list[ClipOut]  # 보낸 create 순서 그대로
+    updated: list[ClipOut]  # 보낸 update 순서 그대로
+    deleted: list[int]
+
+
 # ---------- 트랙 ----------
 
 
@@ -104,7 +128,7 @@ class TrackOut(BaseModel):
     gain_db: float
     pan: float
     muted: bool
-    solo: bool
+    locked: bool
     clips: list[ClipOut]
 
 
@@ -119,7 +143,15 @@ class TrackUpdate(BaseModel):
     gain_db: float | None = Field(default=None, ge=-60, le=12)
     pan: float | None = Field(default=None, ge=-1, le=1)
     muted: bool | None = None
-    solo: bool | None = None
+    locked: bool | None = None
+
+
+class TrackStateChange(BaseModel):
+    """여러 트랙을 한 번에 바꿀 때 한 트랙분 (솔로 = 여러 트랙의 켜짐/꺼짐이 동시에 바뀜)"""
+
+    id: int
+    muted: bool | None = None
+    locked: bool | None = None
 
 
 class ProjectDetail(ProjectOut):

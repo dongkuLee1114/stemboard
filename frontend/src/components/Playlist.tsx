@@ -9,21 +9,33 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from 'react'
-import { fetchPeaks, type Clip, type ClipPatch, type Peaks, type Stem, type Track, type TrackPatch } from '../api'
-import { hasSolo, trackGain } from '../audio/schedule'
+import {
+  fetchPeaks,
+  type BatchUpdate,
+  type ClipBatchInput,
+  type Peaks,
+  type Stem,
+  type Track,
+  type TrackPatch,
+} from '../api'
+import { trackGain } from '../audio/schedule'
+import { soloTrack, toggleLock, toggleTrack, type StateChange } from '../timeline/trackState'
 import { drawPlaylist, readTheme } from '../timeline/draw'
 import { TrackHeader } from './TrackHeader'
+import { clipEndTick, splitClip } from '../timeline/edit'
+import { applyPreview, type Preview } from '../timeline/preview'
 import {
-  clipEndTick,
-  dragCopy,
-  duplicateClip,
-  moveClip,
-  splitClip,
-  trimEnd,
-  trimStart,
-  type SplitResult,
-} from '../timeline/edit'
-import { applyPreview, type ClipFields, type Preview } from '../timeline/preview'
+  clipsInRect,
+  copySelection,
+  groupCopy,
+  groupDuplicate,
+  groupMove,
+  groupTrim,
+  locate,
+  paste,
+  type Clipboard,
+  type Located,
+} from '../timeline/selection'
 import { gridTicks, snap, ticksPerBar, type Grid, type Tempo } from '../timeline/time'
 import {
   DEFAULT_PX_PER_TICK,
@@ -37,7 +49,6 @@ import {
   wheelToScroll,
   xToTick,
   zoomAt,
-  type Hit,
 } from '../timeline/view'
 
 interface Props {
@@ -47,15 +58,15 @@ interface Props {
   grid: Grid
   onGridChange: (grid: Grid) => void
   onAddTrack: () => void
-  onUpdateClip: (clip: Clip, patch: ClipPatch) => void
-  onCreateClip: (trackId: number, fields: ClipFields) => void
-  onDeleteClip: (clip: Clip) => void
-  onSplitClip: (clip: Clip, result: SplitResult) => void
+  /** 클립 편집은 전부 이걸로: 여러 개를 한 번에 만들기·바꾸기·지우기 (전부 되거나 전부 안 되거나) */
+  onClipBatch: (batch: Partial<ClipBatchInput>) => void
   /** 컴퓨터의 오디오 파일들을 끌어다 놓음 → 파일마다 새 트랙 */
   onDropFiles: (files: File[], tick: number) => void
   /** 왼쪽 목록의 스템을 끌어다 놓음. trackIndex가 null이면 새 트랙 */
   onDropStem: (stemId: number, trackIndex: number | null, tick: number) => void
   onTrackChange: (track: Track, patch: TrackPatch) => void
+  /** 켜기/끄기·솔로·잠금: 여러 트랙이 한 번에 바뀔 수 있다 */
+  onTrackStates: (changes: StateChange[]) => void
 
   // ---- 재생 ----
   playing: boolean
@@ -74,10 +85,22 @@ type DropGuide = { tick: number; trackIndex: number | null; label: string }
 
 type Tool = 'select' | 'slice'
 
-interface Drag {
-  kind: 'move' | 'copy' | 'trim-left' | 'trim-right'
-  hit: Hit
-  startX: number
+type Drag =
+  | {
+      kind: 'move' | 'copy' | 'trim-left' | 'trim-right'
+      /** 같이 움직이는 클립들 (선택 묶음, 또는 잡은 클립 하나) */
+      items: Located[]
+      /** 마우스로 잡은 클립. 이 클립을 그리드에 맞추고 나머지는 같은 양만큼 */
+      anchor: Located
+      startX: number
+    }
+  | { kind: 'marquee'; x0: number; y0: number; clickedId: number | null }
+
+interface Marquee {
+  x0: number
+  y0: number
+  x1: number
+  y1: number
 }
 
 /** 이만큼(px) 움직이기 전에는 드래그로 보지 않는다 (클릭만 해서 선택할 때 클립이 튀지 않게) */
@@ -106,7 +129,9 @@ export function Playlist(props: Props) {
   // 화면에 실제로 보이는 플레이리스트 영역 크기 (스크롤바 제외)
   const [view, setView] = useState({ width: 0, height: 0 })
   const [tool, setTool] = useState<Tool>('select')
-  const [selectedId, setSelectedId] = useState<number | null>(null)
+  const [selected, setSelected] = useState<Set<number>>(() => new Set())
+  const [marquee, setMarquee] = useState<Marquee | null>(null)
+  const clipboard = useRef<Clipboard | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [sliceGuide, setSliceGuide] = useState<{ tick: number; trackIndex: number } | null>(null)
 
@@ -122,10 +147,9 @@ export function Playlist(props: Props) {
   const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
 
   const stemsById = useMemo(() => new Map(stems.map((s) => [s.id, s])), [stems])
-  const anySolo = hasSolo(tracks)
   const silentTrackIds = useMemo(
-    () => new Set(tracks.filter((t) => trackGain(t, anySolo) === 0).map((t) => t.id)),
-    [tracks, anySolo],
+    () => new Set(tracks.filter((t) => trackGain(t) === 0).map((t) => t.id)),
+    [tracks],
   )
   const snapTicks = gridTicks(grid, tempo)
 
@@ -269,7 +293,8 @@ export function Playlist(props: Props) {
       scrollTop,
       trackHeight,
       theme: readTheme(canvas),
-      selectedClipId: selectedId,
+      selectedIds: selected,
+      marquee,
       sliceGuide: tool === 'slice' ? sliceGuide : null,
       peaks,
       dropGuide,
@@ -286,7 +311,8 @@ export function Playlist(props: Props) {
     scrollLeft,
     scrollTop,
     trackHeight,
-    selectedId,
+    selected,
+    marquee,
     tool,
     sliceGuide,
     peaks,
@@ -334,34 +360,51 @@ export function Playlist(props: Props) {
     applyZoom(zoomAt(pxRef.current, factor, scroller.clientWidth / 2, pendingScroll.current?.left ?? scroller.scrollLeft))
   }
 
-  // ---------- 키보드: C 자르기, Esc 선택, Delete 삭제, Ctrl+B 복제 ----------
+  // ---------- 키보드 ----------
+  // C 자르기 도구 · Esc 해제 · Delete 선택 삭제 · Ctrl+A 전체 선택
+  // Ctrl+C 복사 · Ctrl+X 잘라내기 · Ctrl+V 붙여넣기(재생 시작 위치에) · Ctrl+B 바로 뒤에 복제
 
-  const { onDeleteClip, onCreateClip } = props
+  const { onClipBatch } = props
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement
-      if (target.closest('input, select, textarea')) return // 글자 입력 중에는 무시
+      if (target.closest('input:not([type=range]), select, textarea')) return // 글자 입력 중에는 무시
 
-      const selected = tracks.flatMap((t) => t.clips).find((c) => c.id === selectedId)
-      if (e.key === 'c' || e.key === 'C') {
-        if (e.ctrlKey || e.metaKey) return // Ctrl+C는 브라우저 복사에 양보
+      const key = e.key.toLowerCase()
+      const ctrl = e.ctrlKey || e.metaKey
+      const items = locate(tracks, selected).filter((i) => i.clip.id > 0) // 저장 중인 임시 클립 제외
+
+      if (!ctrl && key === 'c') {
         setTool((t) => (t === 'slice' ? 'select' : 'slice'))
-      } else if (e.key === 'Escape') {
+      } else if (key === 'escape') {
         setTool('select')
-        setSelectedId(null)
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selected) {
+        setSelected(new Set())
+      } else if ((key === 'delete' || key === 'backspace') && items.length > 0) {
         e.preventDefault()
-        onDeleteClip(selected)
-        setSelectedId(null)
-      } else if ((e.key === 'b' || e.key === 'B') && (e.ctrlKey || e.metaKey) && selected) {
+        onClipBatch({ delete: items.map((i) => i.clip.id) })
+        setSelected(new Set())
+      } else if (ctrl && key === 'a') {
         e.preventDefault()
-        const stem = stemsById.get(selected.stem_id)
-        if (stem) onCreateClip(selected.track_id, duplicateClip(selected, stem, tempo.bpm, snapTicks))
+        setSelected(new Set(tracks.flatMap((t) => t.clips.map((c) => c.id)).filter((id) => id > 0)))
+      } else if (ctrl && (key === 'c' || key === 'x') && items.length > 0) {
+        e.preventDefault()
+        clipboard.current = copySelection(items)
+        if (key === 'x') {
+          onClipBatch({ delete: items.map((i) => i.clip.id) })
+          setSelected(new Set())
+        }
+      } else if (ctrl && key === 'v' && clipboard.current) {
+        e.preventDefault()
+        onClipBatch({ create: paste(clipboard.current, startTick, new Set(tracks.map((t) => t.id))) })
+      } else if (ctrl && key === 'b' && items.length > 0) {
+        e.preventDefault()
+        const copies = groupDuplicate(items, stemsById, tempo.bpm, snapTicks)
+        onClipBatch({ create: copies.map((c) => ({ track_id: tracks[c.trackIndex].id, ...c.fields })) })
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [tracks, selectedId, stemsById, tempo.bpm, snapTicks, onDeleteClip, onCreateClip])
+  }, [tracks, selected, stemsById, tempo.bpm, snapTicks, startTick, onClipBatch])
 
   // ---------- 마우스 ----------
 
@@ -376,8 +419,18 @@ export function Playlist(props: Props) {
     return hit && hit.clip.id > 0 ? hit : null // 저장 중인 임시 클립은 아직 잡을 수 없다
   }
 
-  const trackAt = (y: number) =>
-    tracks[Math.min(Math.max(trackIndexAtY(y, trackHeight), 0), tracks.length - 1)]
+  /** y 위치의 트랙 순서 (위아래 끝 트랙을 넘어가면 끝 트랙) */
+  const trackIndexAt = (y: number) => Math.min(Math.max(trackIndexAtY(y, trackHeight), 0), tracks.length - 1)
+
+  /** 범위 선택 사각형 → 선택된 클립 id */
+  function idsInMarquee(m: Marquee) {
+    return clipsInRect(tracks, stemsById, tempo.bpm, {
+      tick0: xToTick(m.x0, pxPerTick, scrollLeft),
+      tick1: xToTick(m.x1, pxPerTick, scrollLeft),
+      track0: trackIndexAt(m.y0),
+      track1: trackIndexAt(m.y1),
+    }).filter((id) => id > 0)
+  }
 
   function onPointerDown(e: PointerEvent<HTMLCanvasElement>) {
     // 휠 클릭 드래그: 화면 끌어서 이동 (FL Studio와 같음)
@@ -399,19 +452,39 @@ export function Playlist(props: Props) {
 
     const hit = hitAt(x, y)
 
+    // Ctrl + 드래그: 범위 선택 / Ctrl + 클릭: 클립 하나 선택에 넣기·빼기
+    if (e.ctrlKey || e.metaKey) {
+      drag.current = { kind: 'marquee', x0: x, y0: y, clickedId: hit?.clip.id ?? null }
+      e.currentTarget.setPointerCapture(e.pointerId)
+      return
+    }
+
     if (tool === 'slice') {
       if (!hit) return
       const stem = stemsById.get(hit.clip.stem_id)!
       const result = splitClip(hit.clip, stem, snap(xToTick(x, pxPerTick, scrollLeft), snapTicks), tempo.bpm)
-      if (result) props.onSplitClip(hit.clip, result)
+      if (result) {
+        props.onClipBatch({
+          update: [{ id: hit.clip.id, ...result.left }],
+          create: [{ track_id: hit.clip.track_id, ...result.right }],
+        })
+      }
       return
     }
 
-    setSelectedId(hit?.clip.id ?? null)
-    if (!hit) return
+    if (!hit) {
+      setSelected(new Set())
+      return
+    }
+
+    // 선택된 클립을 잡으면 선택 묶음 전체를, 아니면 그 클립 하나를
+    const group = selected.has(hit.clip.id) ? selected : new Set([hit.clip.id])
+    if (group !== selected) setSelected(group)
+    const items = locate(tracks, group).filter((i) => i.clip.id > 0)
+    const anchor = items.find((i) => i.clip.id === hit.clip.id)!
     const kind =
       hit.zone === 'left' ? 'trim-left' : hit.zone === 'right' ? 'trim-right' : e.shiftKey ? 'copy' : 'move'
-    drag.current = { kind, hit, startX: x }
+    drag.current = { kind, items, anchor, startX: x }
     e.currentTarget.setPointerCapture(e.pointerId) // 캔버스 밖으로 나가도 드래그가 이어지게
   }
 
@@ -434,52 +507,61 @@ export function Playlist(props: Props) {
         setSliceGuide(
           hit ? { tick: snap(xToTick(x, pxPerTick, scrollLeft), snapTicks), trackIndex: hit.trackIndex } : null,
         )
+      } else if (e.ctrlKey || e.metaKey) {
+        canvas.style.cursor = 'crosshair'
       } else {
         canvas.style.cursor = !hit ? 'default' : hit.zone === 'body' ? (e.shiftKey ? 'copy' : 'grab') : 'ew-resize'
       }
       return
     }
 
-    const clip = d.hit.clip
-    const stem = stemsById.get(clip.stem_id)!
-    const target = trackAt(y)
-    if (Math.abs(x - d.startX) < DRAG_THRESHOLD_PX && target.id === clip.track_id) {
+    if (d.kind === 'marquee') {
+      if (Math.abs(x - d.x0) < DRAG_THRESHOLD_PX && Math.abs(y - d.y0) < DRAG_THRESHOLD_PX) return
+      const m = { x0: d.x0, y0: Math.max(d.y0, RULER_HEIGHT), x1: x, y1: Math.max(y, RULER_HEIGHT) }
+      setMarquee(m)
+      setSelected(new Set(idsInMarquee(m))) // 끄는 동안에도 선택되는 클립이 바로 보이게
+      return
+    }
+
+    const deltaTracks = trackIndexAt(y) - d.anchor.trackIndex
+    if (Math.abs(x - d.startX) < DRAG_THRESHOLD_PX && deltaTracks === 0) {
       setPreview(null)
       return
     }
     const delta = (x - d.startX) / pxPerTick
+    const trackIdAt = (index: number) => tracks[index].id
 
     switch (d.kind) {
-      case 'move':
+      case 'move': {
         canvas.style.cursor = 'grabbing'
-        setPreview({ kind: 'move', clipId: clip.id, trackId: target.id, ...moveClip(clip, delta, snapTicks) })
+        const placements = groupMove(d.items, d.anchor, delta, deltaTracks, snapTicks, tracks.length)
+        setPreview({
+          kind: 'move',
+          placements: placements.map((p) => ({ clipId: p.clipId, trackId: trackIdAt(p.trackIndex), start_tick: p.start_tick })),
+        })
         break
+      }
       case 'copy': {
         canvas.style.cursor = 'copy'
-        const copy = dragCopy(clip, delta, snapTicks, target.id !== clip.track_id)
-        setPreview(copy ? { kind: 'copy', trackId: target.id, clip: copy } : null)
+        const copies = groupCopy(d.items, d.anchor, delta, deltaTracks, snapTicks, tracks.length)
+        setPreview(
+          copies ? { kind: 'copy', copies: copies.map((c) => ({ trackId: trackIdAt(c.trackIndex), clip: c.fields })) } : null,
+        )
         break
       }
       case 'trim-left':
-        setPreview({
-          kind: 'trim',
-          clipId: clip.id,
-          patch: trimStart(clip, stem, snap(clip.start_tick + delta, snapTicks), tempo.bpm),
-        })
-        break
       case 'trim-right': {
-        const end = clipEndTick(clip, stem, tempo.bpm)
+        const edge = d.kind === 'trim-left' ? 'left' : 'right'
         setPreview({
           kind: 'trim',
-          clipId: clip.id,
-          patch: trimEnd(clip, stem, snap(end + delta, snapTicks), tempo.bpm),
+          patches: groupTrim(d.items, d.anchor, edge, delta, snapTicks, stemsById, tempo.bpm),
         })
         break
       }
     }
   }
 
-  /** 마우스를 놓으면 미리보기대로 저장한다 */
+  /** 마우스를 놓으면 미리보기대로 한 번에 저장한다 */
   function onPointerUp(e: PointerEvent<HTMLCanvasElement>) {
     if (pan.current) {
       pan.current = null
@@ -490,18 +572,41 @@ export function Playlist(props: Props) {
     drag.current = null
     const p = preview
     setPreview(null)
-    if (!d || !p) return
-    const clip = d.hit.clip
+    if (!d) return
 
+    if (d.kind === 'marquee') {
+      if (!marquee && d.clickedId !== null) {
+        // Ctrl + 클릭: 그 클립만 선택에 넣거나 빼기
+        const next = new Set(selected)
+        if (next.has(d.clickedId)) next.delete(d.clickedId)
+        else next.add(d.clickedId)
+        setSelected(next)
+      }
+      setMarquee(null)
+      return
+    }
+
+    if (!p) {
+      // 움직이지 않고 클릭만 했으면 그 클립 하나만 선택
+      setSelected(new Set([d.anchor.clip.id]))
+      return
+    }
+
+    const before = new Map(d.items.map((i) => [i.clip.id, i.clip]))
     if (p.kind === 'move') {
-      const patch: ClipPatch = {}
-      if (p.trackId !== clip.track_id) patch.track_id = p.trackId
-      if (p.start_tick !== clip.start_tick) patch.start_tick = p.start_tick
-      if (Object.keys(patch).length > 0) props.onUpdateClip(clip, patch)
+      const update: BatchUpdate[] = []
+      for (const m of p.placements) {
+        const clip = before.get(m.clipId)!
+        const change: BatchUpdate = { id: m.clipId }
+        if (m.trackId !== clip.track_id) change.track_id = m.trackId
+        if (m.start_tick !== clip.start_tick) change.start_tick = m.start_tick
+        if (Object.keys(change).length > 1) update.push(change)
+      }
+      if (update.length > 0) props.onClipBatch({ update })
     } else if (p.kind === 'copy') {
-      props.onCreateClip(p.trackId, p.clip)
+      props.onClipBatch({ create: p.copies.map((c) => ({ track_id: c.trackId, ...c.clip })) })
     } else {
-      props.onUpdateClip(clip, p.patch)
+      props.onClipBatch({ update: p.patches.map((t) => ({ id: t.clipId, ...t.patch })) })
     }
   }
 
@@ -509,16 +614,21 @@ export function Playlist(props: Props) {
     pan.current = null
     drag.current = null
     setPreview(null)
+    setMarquee(null)
   }
 
-  /** 오른쪽 클릭: 클립 삭제 (FL Studio와 같음) */
+  /** 오른쪽 클릭: 누른 클립 하나만 삭제 (선택 전체 삭제는 Delete / Ctrl+X) */
   function onContextMenu(e: MouseEvent<HTMLCanvasElement>) {
     e.preventDefault()
     const { x, y } = localPoint(e)
     const hit = hitAt(x, y)
     if (!hit) return
-    props.onDeleteClip(hit.clip)
-    if (selectedId === hit.clip.id) setSelectedId(null)
+    props.onClipBatch({ delete: [hit.clip.id] })
+    if (selected.has(hit.clip.id)) {
+      const next = new Set(selected)
+      next.delete(hit.clip.id)
+      setSelected(next)
+    }
   }
 
   // ---------- 끌어다 놓기 ----------
@@ -607,7 +717,7 @@ export function Playlist(props: Props) {
           </button>
         </div>
         <span className="hint">
-          휠 위아래 · Shift+휠 좌우 · Ctrl+휠 가로 줌 · Alt+휠 세로 줌 · 휠 클릭 드래그 이동 · 우클릭 삭제
+          Ctrl+드래그 범위 선택 · Ctrl+C/X/V · Delete 선택 삭제 · 우클릭 하나 삭제 · Shift+드래그 복제 · Alt+휠 세로 줌
         </span>
       </div>
 
@@ -622,7 +732,9 @@ export function Playlist(props: Props) {
                   key={track.id}
                   track={track}
                   height={trackHeight}
-                  silencedBySolo={anySolo && !track.solo}
+                  onToggle={() => props.onTrackStates(toggleTrack(track))}
+                  onSolo={() => props.onTrackStates(soloTrack(tracks, track.id))}
+                  onToggleLock={() => props.onTrackStates(toggleLock(track))}
                   onChange={(patch) => props.onTrackChange(track, patch)}
                 />
               ))}

@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, Float, ForeignKey, String, func
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, Float, ForeignKey, String, false, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -101,7 +101,8 @@ class Track(Base):
     gain_db: Mapped[float] = mapped_column(Float, default=0.0)
     pan: Mapped[float] = mapped_column(Float, default=0.0)  # -1(왼쪽) ~ 1(오른쪽)
     muted: Mapped[bool] = mapped_column(default=False)
-    solo: Mapped[bool] = mapped_column(default=False)
+    # 잠금: 다른 트랙을 솔로해도 이 트랙은 자동으로 꺼지지 않는다 (FL Studio 방식)
+    locked: Mapped[bool] = mapped_column(default=False, server_default=false())
 
     project: Mapped[Project] = relationship(back_populates="tracks")
     clips: Mapped[list["Clip"]] = relationship(

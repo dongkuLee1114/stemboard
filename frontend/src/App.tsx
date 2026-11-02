@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import {
+  clipBatch,
   createClip,
   createTrack,
-  deleteClip,
   getProject,
-  updateClip,
   updateProject,
   updateTrack,
+  updateTrackStates,
   uploadStem,
   type Clip,
-  type ClipPatch,
+  type ClipBatchInput,
   type Plan,
   type ProjectDetail,
   type Stem,
@@ -22,8 +22,9 @@ import { Playlist } from './components/Playlist'
 import { StemBrowser } from './components/StemBrowser'
 import { Transport } from './components/Transport'
 import { loadCurrentProject } from './currentProject'
-import { clipEndTick, snapUp, type SplitResult } from './timeline/edit'
-import { removeClip, upsertClip, type ClipFields } from './timeline/preview'
+import { clipEndTick, snapUp } from './timeline/edit'
+import { findClip, removeClip, upsertClip, type ClipFields } from './timeline/preview'
+import { applyStateChanges, type StateChange } from './timeline/trackState'
 import { ticksPerBar, type Grid, type Tempo } from './timeline/time'
 import './App.css'
 
@@ -222,6 +223,17 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     pending.set(track.id, entry)
   }
 
+  /** 켜기/끄기·솔로·잠금: 바로 반영하고, 바뀐 트랙들을 한 번에 저장 (전부 되거나 전부 안 되거나) */
+  async function changeTrackStates(changes: StateChange[]) {
+    if (changes.length === 0) return
+    setTracks((ts) => applyStateChanges(ts, changes))
+    try {
+      await updateTrackStates(project.id, changes)
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
   // ---------- 편집 ----------
 
   const update = (fn: (p: ProjectDetail) => ProjectDetail) => setProject((prev) => (prev ? fn(prev) : prev))
@@ -309,16 +321,6 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     await createClipAction(track.id, wholeClip(stem, snapUp(end, ticksPerBar(tempo))))
   }
 
-  async function updateClipAction(clip: Clip, patch: ClipPatch) {
-    setTracks((t) => upsertClip(t, { ...clip, ...patch }))
-    try {
-      const saved = await updateClip(clip.id, patch)
-      setTracks((t) => upsertClip(t, saved))
-    } catch (err) {
-      await resync(err)
-    }
-  }
-
   async function createClipAction(trackId: number, fields: ClipFields) {
     const temp: Clip = { ...fields, id: tempId.current--, track_id: trackId }
     setTracks((t) => upsertClip(t, temp))
@@ -330,23 +332,40 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     }
   }
 
-  async function deleteClipAction(clip: Clip) {
-    setTracks((t) => removeClip(t, clip.id))
-    try {
-      await deleteClip(clip.id)
-    } catch (err) {
-      await resync(err)
-    }
-  }
+  /**
+   * 여러 클립을 한 번에 만들기·바꾸기·지우기 (선택 편집, 자르기, 붙여넣기 …).
+   * 화면은 바로 바꾸고, 서버에는 한 번에 보낸다. 실패하면 서버 상태로 되돌린다.
+   */
+  async function clipBatchAction(input: Partial<ClipBatchInput>) {
+    const batch: ClipBatchInput = { create: input.create ?? [], update: input.update ?? [], delete: input.delete ?? [] }
+    if (batch.create.length + batch.update.length + batch.delete.length === 0) return
 
-  /** 자르기 = 앞 조각 길이 줄이기 + 뒤 조각 새로 만들기 */
-  async function splitClipAction(clip: Clip, result: SplitResult) {
-    const temp: Clip = { ...result.right, id: tempId.current--, track_id: clip.track_id }
-    setTracks((t) => upsertClip(upsertClip(t, { ...clip, ...result.left }), temp))
+    const temps: Clip[] = batch.create.map((c) => ({
+      offset_frames: 0,
+      stretch_mode: 'none',
+      ...c,
+      length_frames: c.length_frames ?? 0,
+      id: tempId.current--,
+    }))
+    setTracks((tracks) => {
+      let next = tracks
+      for (const id of batch.delete) next = removeClip(next, id)
+      for (const { id, ...patch } of batch.update) {
+        const clip = findClip(next, id)
+        if (clip) next = upsertClip(next, { ...clip, ...patch })
+      }
+      for (const temp of temps) next = upsertClip(next, temp)
+      return next
+    })
+
     try {
-      const left = await updateClip(clip.id, result.left)
-      const right = await createClip(clip.track_id, result.right)
-      setTracks((t) => upsertClip(upsertClip(removeClip(t, temp.id), left), right))
+      const result = await clipBatch(project.id, batch)
+      setTracks((tracks) => {
+        let next = tracks
+        for (const temp of temps) next = removeClip(next, temp.id)
+        for (const clip of [...result.created, ...result.updated]) next = upsertClip(next, clip)
+        return next
+      })
     } catch (err) {
       await resync(err)
     }
@@ -405,13 +424,11 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           grid={grid}
           onGridChange={setGrid}
           onAddTrack={() => void addTrack()}
-          onUpdateClip={(clip, patch) => void updateClipAction(clip, patch)}
-          onCreateClip={(trackId, fields) => void createClipAction(trackId, fields)}
-          onDeleteClip={(clip) => void deleteClipAction(clip)}
-          onSplitClip={(clip, result) => void splitClipAction(clip, result)}
+          onClipBatch={(batch) => void clipBatchAction(batch)}
           onDropFiles={(files, tick) => void dropFiles(files, tick)}
           onDropStem={(stemId, trackIndex, tick) => void dropStem(stemId, trackIndex, tick)}
           onTrackChange={changeTrack}
+          onTrackStates={(changes) => void changeTrackStates(changes)}
           playing={playing}
           startTick={startTick}
           positionTick={positionTick}

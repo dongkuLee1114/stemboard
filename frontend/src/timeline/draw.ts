@@ -1,6 +1,6 @@
 import type { Peaks, Stem, Track } from '../api'
 import { clipLengthTicks, ticksPerBar, type Tempo } from './time'
-import { GHOST_ID } from './preview'
+import { isGhost } from './preview'
 import { RULER_HEIGHT, TRACK_HEIGHT, tickToX, visibleGridTicks } from './view'
 import { columnFrames, rangeMinMax } from './waveform'
 
@@ -51,7 +51,9 @@ export interface DrawArgs {
   /** 트랙 높이 (세로 확대/축소) */
   trackHeight?: number
   theme: Theme
-  selectedClipId?: number | null
+  selectedIds?: Set<number>
+  /** Ctrl+드래그 범위 선택 사각형 (x는 화면, y는 내용 좌표) */
+  marquee?: { x0: number; y0: number; x1: number; y1: number } | null
   /** 자르기 도구일 때 마우스가 가리키는 자를 위치 (틱) */
   sliceGuide?: { tick: number; trackIndex: number } | null
   /** 스템별 파형 피크 (아직 안 받은 스템은 없음) */
@@ -130,8 +132,8 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
       if (x > width || x + w < 0) continue // 화면 밖은 건너뜀
 
       const hue = stemHue(stem.id)
-      const ghost = clip.id === GHOST_ID // Shift+드래그 중인 복사본 미리보기
-      const selected = clip.id === a.selectedClipId
+      const ghost = isGhost(clip.id) // Shift+드래그 중인 복사본 미리보기
+      const selected = a.selectedIds?.has(clip.id) ?? false
       ctx.fillStyle = `hsl(${hue} 55% 42% / ${ghost ? 0.45 : 0.85})`
       roundRect(ctx, x, top, w, h, 4)
       ctx.fill()
@@ -195,6 +197,19 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
     ctx.font = '12px system-ui, sans-serif'
     ctx.textBaseline = 'top'
     ctx.fillText(g.label, x + 6, top + 6)
+  }
+
+  // ---- 범위 선택 사각형 ----
+  if (a.marquee) {
+    const m = a.marquee
+    const x = Math.min(m.x0, m.x1)
+    const y = Math.min(m.y0, m.y1)
+    ctx.fillStyle = 'rgba(240, 166, 60, 0.12)'
+    ctx.fillRect(x, y, Math.abs(m.x1 - m.x0), Math.abs(m.y1 - m.y0))
+    ctx.strokeStyle = '#f0a63c'
+    ctx.setLineDash([4, 3])
+    ctx.strokeRect(x + 0.5, y + 0.5, Math.abs(m.x1 - m.x0), Math.abs(m.y1 - m.y0))
+    ctx.setLineDash([])
   }
 
   ctx.restore() // 트랙 영역 끝

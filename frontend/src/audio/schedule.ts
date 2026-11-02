@@ -79,13 +79,9 @@ export function planPlayback(
 export const dbToGain = (db: number) => (db <= -60 ? 0 : 10 ** (db / 20))
 
 /**
- * 트랙의 실제 볼륨 배율.
- * 뮤트면 0, 솔로된 트랙이 하나라도 있으면 솔로 아닌 트랙은 0.
+ * 트랙의 실제 볼륨 배율. 꺼진 트랙은 0.
+ * (솔로는 FL처럼 '다른 트랙들을 끄는 동작'이라 여기서는 꺼짐 여부만 보면 된다)
  */
-export function trackGain(track: Pick<Track, 'gain_db' | 'muted' | 'solo'>, anySolo: boolean) {
-  if (track.muted) return 0
-  if (anySolo && !track.solo) return 0
-  return dbToGain(track.gain_db)
+export function trackGain(track: Pick<Track, 'gain_db' | 'muted'>) {
+  return track.muted ? 0 : dbToGain(track.gain_db)
 }
-
-export const hasSolo = (tracks: Pick<Track, 'solo'>[]) => tracks.some((t) => t.solo)

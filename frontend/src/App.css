@@ -257,6 +257,7 @@
 }
 
 .track-name {
+  min-width: 0;
   color: var(--text-h);
   font-weight: 600;
   font-size: 13px;
@@ -272,26 +273,44 @@
   gap: 4px;
 }
 
-.ms {
-  width: 22px;
-  height: 18px;
+.track-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* 켜짐 표시등 (FL Studio의 초록 스위치) */
+.track-led {
+  flex: none;
+  width: 14px;
+  height: 14px;
   padding: 0;
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1;
-  color: var(--text);
+  border-radius: 50%;
+  border: 1px solid #555a68;
+  background: #2a2c35;
+  cursor: pointer;
 }
 
-.ms.mute.on {
-  background: #6b2c2e;
-  border-color: var(--danger);
-  color: #fff;
+.track-led.on {
+  background: #6fdc7c;
+  border-color: #9df0a6;
+  box-shadow: 0 0 6px rgba(111, 220, 124, 0.55);
 }
 
-.ms.solo.on {
-  background: #5b4a1c;
+.track-led:hover {
   border-color: var(--accent);
+}
+
+.track-lock {
+  display: flex;
+  flex: none;
   color: var(--accent);
+}
+
+.lock-icon {
+  width: 11px;
+  height: 11px;
 }
 
 .track-header input[type='range'] {

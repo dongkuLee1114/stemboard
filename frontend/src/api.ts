@@ -46,7 +46,8 @@ export interface Track {
   gain_db: number
   pan: number
   muted: boolean
-  solo: boolean
+  /** 잠금: 다른 트랙을 솔로해도 자동으로 꺼지지 않음 */
+  locked: boolean
   clips: Clip[]
 }
 
@@ -153,10 +154,16 @@ export async function fetchPeaks(stem: Pick<Stem, 'id' | 'created_at'>): Promise
 export const createTrack = (projectId: number, name?: string) =>
   request<Track>(`/api/projects/${projectId}/tracks`, { method: 'POST', ...json(name ? { name } : {}) })
 
-export type TrackPatch = Partial<Pick<Track, 'name' | 'position' | 'gain_db' | 'pan' | 'muted' | 'solo'>>
+export type TrackPatch = Partial<Pick<Track, 'name' | 'position' | 'gain_db' | 'pan' | 'muted' | 'locked'>>
 
 export const updateTrack = (trackId: number, patch: TrackPatch) =>
   request<Track>(`/api/tracks/${trackId}`, { method: 'PATCH', ...json(patch) })
+
+/** 여러 트랙의 켜짐/꺼짐·잠금을 한 번에 (솔로). 전부 저장되거나 전부 실패한다 */
+export const updateTrackStates = (
+  projectId: number,
+  changes: { id: number; muted?: boolean; locked?: boolean }[],
+) => request<Track[]>(`/api/projects/${projectId}/tracks`, { method: 'PATCH', ...json(changes) })
 
 export type NewClip = Pick<Clip, 'stem_id' | 'start_tick'> &
   Partial<Pick<Clip, 'offset_frames' | 'length_frames' | 'stretch_mode'>>
@@ -170,6 +177,25 @@ export type ClipPatch = Partial<
 
 export const updateClip = (clipId: number, patch: ClipPatch) =>
   request<Clip>(`/api/clips/${clipId}`, { method: 'PATCH', ...json(patch) })
+
+export type BatchCreate = NewClip & { track_id: number }
+export type BatchUpdate = ClipPatch & { id: number }
+
+export interface ClipBatchInput {
+  create: BatchCreate[]
+  update: BatchUpdate[]
+  delete: number[]
+}
+
+export interface ClipBatchResult {
+  created: Clip[] // 보낸 create 순서 그대로
+  updated: Clip[]
+  deleted: number[]
+}
+
+/** 여러 클립을 한 번에 만들기·바꾸기·지우기. 전부 저장되거나 전부 실패한다 */
+export const clipBatch = (projectId: number, body: ClipBatchInput) =>
+  request<ClipBatchResult>(`/api/projects/${projectId}/clips/batch`, { method: 'POST', ...json(body) })
 
 export const deleteClip = (clipId: number) =>
   request<void>(`/api/clips/${clipId}`, { method: 'DELETE' })

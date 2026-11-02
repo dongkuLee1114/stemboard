@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Clip, Track } from '../api'
 import { PPQ } from '../timeline/time'
-import { dbToGain, hasSolo, planPlayback, trackGain } from './schedule'
+import { dbToGain, planPlayback, trackGain } from './schedule'
 
 const BAR = 4 * PPQ
 // 120 BPM: 1박 = 0.5초, 1마디 = 2초
@@ -88,20 +88,10 @@ describe('믹서', () => {
     expect(dbToGain(-60)).toBe(0)
   })
 
-  const t = (o: Partial<Track>) => ({ gain_db: 0, muted: false, solo: false, ...o })
+  const t = (o: Partial<Track>) => ({ gain_db: 0, muted: false, ...o })
 
-  it('뮤트는 0', () => {
-    expect(trackGain(t({ muted: true }), false)).toBe(0)
-  })
-
-  it('솔로가 있으면 솔로 아닌 트랙은 0', () => {
-    const tracks = [t({ solo: true }), t({})]
-    expect(hasSolo(tracks)).toBe(true)
-    expect(trackGain(tracks[0], true)).toBe(1)
-    expect(trackGain(tracks[1], true)).toBe(0)
-  })
-
-  it('뮤트가 솔로보다 우선', () => {
-    expect(trackGain(t({ solo: true, muted: true }), true)).toBe(0)
+  it('꺼진 트랙은 0, 켜진 트랙은 볼륨대로', () => {
+    expect(trackGain(t({ muted: true }))).toBe(0)
+    expect(trackGain(t({ gain_db: -6 }))).toBeCloseTo(0.501, 3)
   })
 })
