@@ -165,7 +165,7 @@ export function Playlist(props: Props) {
     for (const stem of stems) {
       if (requestedPeaks.current.has(stem.id)) continue
       requestedPeaks.current.add(stem.id)
-      fetchPeaks(stem.id)
+      fetchPeaks(stem)
         .then((p) => setPeaks((prev) => new Map(prev).set(stem.id, p)))
         .catch(() => requestedPeaks.current.delete(stem.id)) // 실패하면 다음에 다시 시도
     }

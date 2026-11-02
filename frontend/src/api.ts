@@ -133,9 +133,14 @@ export interface Peaks {
   data: Int8Array
 }
 
-/** 파형 그리기용 피크 데이터 (서버가 미리 계산해 둔 작은 바이너리) */
-export async function fetchPeaks(stemId: number): Promise<Peaks> {
-  const res = await fetch(`/api/stems/${stemId}/peaks`)
+/**
+ * 파형 그리기용 피크 데이터 (서버가 미리 계산해 둔 작은 바이너리).
+ * 주소에 스템 생성 시각을 붙여서, DB 초기화로 같은 번호가 다른 스템에 다시 쓰여도
+ * 브라우저에 남은 예전 스템의 데이터가 섞이지 않게 한다.
+ */
+export async function fetchPeaks(stem: Pick<Stem, 'id' | 'created_at'>): Promise<Peaks> {
+  const version = encodeURIComponent(stem.created_at)
+  const res = await fetch(`/api/stems/${stem.id}/peaks?v=${version}`)
   if (!res.ok) throw new ApiError(res.status, await errorMessage(res))
   return {
     samplesPerPeak: Number(res.headers.get('X-Samples-Per-Peak')),

@@ -180,3 +180,37 @@ def test_iter_chunks_reads_in_large_blocks_and_closes():
     assert b"".join(chunks) == data
     assert len(chunks) == -(-len(data) // (64 * 1024))  # 줄 단위가 아니라 블록 단위
     assert f.closed
+
+
+# ---------- 캐시 (내용 지문 ETag) ----------
+
+def test_peaks_and_audio_are_revalidated_by_content(client, project):
+    stem = upload(client, project["id"], wav_bytes(value=0.3)).json()
+    for path in ["peaks", "audio"]:
+        url = f"/api/stems/{stem['id']}/{path}"
+        first = client.get(url)
+        assert first.headers["cache-control"] == "private, no-cache"  # 쓸 때마다 서버에 확인
+        etag = first.headers["etag"]
+
+        again = client.get(url, headers={"If-None-Match": etag})
+        assert again.status_code == 304  # 같은 내용이면 본문 없이
+        assert again.content == b""
+
+
+def test_same_id_with_different_content_gets_different_etag(client, project, db):
+    """DB를 초기화해서 같은 번호가 다른 스템에 다시 쓰여도, 브라우저의 예전 사본은 쓰이지 않아야 한다."""
+    from sqlalchemy import text
+
+    old = upload(client, project["id"], wav_bytes(value=0.1)).json()
+    old_etag = client.get(f"/api/stems/{old['id']}/peaks").headers["etag"]
+
+    # 같은 번호로 다른 내용의 스템을 만든다 (DB 초기화 후 번호가 재사용된 상황)
+    client.delete(f"/api/projects/{project['id']}")
+    db.execute(text(f"ALTER SEQUENCE stems_id_seq RESTART WITH {int(old['id'])}"))  # DDL은 매개변수 바인딩 불가
+    p2 = client.post("/api/projects", json={"name": "after reset"}).json()
+    new = upload(client, p2["id"], wav_bytes(value=0.9)).json()
+    assert new["id"] == old["id"]
+
+    res = client.get(f"/api/stems/{new['id']}/peaks", headers={"If-None-Match": old_etag})
+    assert res.status_code == 200  # 예전 지문으로는 304가 나오지 않는다
+    assert res.headers["etag"] != old_etag

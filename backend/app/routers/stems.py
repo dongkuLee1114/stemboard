@@ -1,7 +1,7 @@
 import io
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
@@ -114,6 +114,22 @@ def update_stem(stem_id: int, body: StemUpdate, db: Session = Depends(get_db)):
     return stem
 
 
+# 캐시 정책: 브라우저가 저장해 두되, 쓸 때마다 "아직 같은 내용이냐"고 서버에 확인한다 (no-cache).
+# 내용이 같으면 서버는 304(본문 없음)만 돌려줘서 빠르다.
+# 스템 번호(id)는 DB를 초기화하면 1부터 다시 쓰이기 때문에, 번호만 보고 '절대 안 바뀜'으로 캐시하면
+# 예전 스템의 데이터가 새 스템에 잘못 보인다. 그래서 '내용 해시'를 ETag(내용 지문)로 쓴다.
+REVALIDATE = "private, no-cache"
+
+
+def content_etag(kind: str, digest: str) -> str:
+    return f'"{kind}-{digest}"'
+
+
+def not_modified(request: Request, etag: str) -> bool:
+    """브라우저가 가진 사본이 지금 내용과 같은지 (If-None-Match 헤더로 확인)"""
+    return etag in (request.headers.get("if-none-match") or "")
+
+
 def iter_chunks(file, chunk_size: int = 1024 * 1024):
     """파일을 1MB씩 읽어 보낸다.
 
@@ -128,33 +144,44 @@ def iter_chunks(file, chunk_size: int = 1024 * 1024):
 @router.get("/stems/{stem_id}/audio")
 def read_stem_audio(
     stem_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     storage: Storage = Depends(get_storage),
 ):
     stem = get_stem_or_404(stem_id, db)
     key, size = stem.storage_key, stem.size_bytes
+    etag = content_etag("audio", stem.sha256)
 
     # 전송은 오래 걸릴 수 있다 (브라우저가 재생 중 연결을 붙잡고 있는 경우 등).
     # 그동안 DB 트랜잭션이 열려 있으면 stems 테이블이 잠겨 마이그레이션이 멈추므로, 먼저 닫는다.
     db.close()
 
+    headers = {"ETag": etag, "Cache-Control": REVALIDATE}
+    if not_modified(request, etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
     return StreamingResponse(
         iter_chunks(storage.open(key)),
         media_type="audio/wav",
-        headers={"Content-Length": str(size)},
+        headers={**headers, "Content-Length": str(size)},
     )
 
 
 @router.get("/stems/{stem_id}/peaks")
 def read_stem_peaks(
     stem_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     storage: Storage = Depends(get_storage),
 ):
     """파형 그리기용 피크 데이터 (int8 [min, max] 반복). 바이너리로 보낸다."""
     stem = get_stem_or_404(stem_id, db)
     audio_key, key = stem.storage_key, peaks_key(stem.sha256)
+    etag = content_etag("peaks", stem.sha256)
     db.close()  # 아래 계산이 오래 걸릴 수 있어서 DB 연결을 먼저 돌려준다
+
+    headers = {"X-Samples-Per-Peak": str(SAMPLES_PER_PEAK), "ETag": etag, "Cache-Control": REVALIDATE}
+    if not_modified(request, etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
 
     # 피크 기능 이전에 올라온 스템은 처음 요청할 때 만들어 저장한다
     if not storage.exists(key):
@@ -163,12 +190,4 @@ def read_stem_peaks(
 
     with storage.open(key) as f:
         data = f.read()
-    return Response(
-        data,
-        media_type="application/octet-stream",
-        headers={
-            "X-Samples-Per-Peak": str(SAMPLES_PER_PEAK),
-            # 스템 내용은 바뀌지 않으므로 브라우저가 오래 캐시해도 된다
-            "Cache-Control": "public, max-age=31536000, immutable",
-        },
-    )
+    return Response(data, media_type="application/octet-stream", headers=headers)
