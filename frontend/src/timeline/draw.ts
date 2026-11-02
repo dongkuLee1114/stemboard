@@ -1,4 +1,5 @@
-import type { Peaks, Stem, Track } from '../api'
+import type { Memo, Peaks, Stem, Track } from '../api'
+import { FLAG } from '../memos'
 import { clipLengthTicks, ticksPerBar, type Tempo } from './time'
 import { isGhost } from './preview'
 import { RULER_HEIGHT, TRACK_HEIGHT, tickToX, visibleGridTicks } from './view'
@@ -64,6 +65,16 @@ export interface DrawArgs {
   startTick?: number
   /** 지금 소리가 안 나는 트랙 (뮤트, 또는 다른 트랙 솔로) → 클립을 흐리게 */
   silentTrackIds?: Set<number>
+  /** 메모 (눈금자에 깃발, 트랙 위에 옅은 세로선) */
+  memos?: Pick<Memo, 'id' | 'tick' | 'todo' | 'done' | 'track_id'>[]
+  /** 메모 패널에서 고른 메모 (깃발을 강조) */
+  selectedMemoId?: number | null
+}
+
+/** 메모 깃발 색: 메모 노랑, 안 끝난 할 일 청록, 끝난 할 일 회색 */
+export function memoColor(m: Pick<Memo, 'todo' | 'done'>): string {
+  if (!m.todo) return '#e6d34a'
+  return m.done ? '#6b6e7c' : '#3ecfcf'
 }
 
 export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
@@ -212,6 +223,24 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
     ctx.setLineDash([])
   }
 
+  // ---- 메모 위치: 옅은 점선 (트랙 메모면 그 트랙 줄에만) ----
+  if (a.memos?.length) {
+    ctx.setLineDash([3, 4])
+    for (const m of a.memos) {
+      const x = Math.round(tickToX(m.tick, pxPerTick, scrollLeft)) + 0.5
+      if (x < -1 || x > width + 1) continue
+      const row = m.track_id === null ? -1 : a.tracks.findIndex((t) => t.id === m.track_id)
+      const y0 = row >= 0 ? RULER_HEIGHT + row * TH : RULER_HEIGHT
+      const y1 = row >= 0 ? y0 + TH : Math.max(lanesBottom, visibleBottom)
+      ctx.strokeStyle = memoColor(m) + (m.id === a.selectedMemoId ? 'cc' : '55')
+      ctx.beginPath()
+      ctx.moveTo(x, y0)
+      ctx.lineTo(x, y1)
+      ctx.stroke()
+    }
+    ctx.setLineDash([])
+  }
+
   ctx.restore() // 트랙 영역 끝
 
   // ---- 눈금자 (맨 위 고정, 가장 나중에 그려서 위에 덮이게) ----
@@ -235,6 +264,30 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
     const x = tickToX(b * bar, pxPerTick, scrollLeft)
     ctx.fillText(String(b + 1), x + 4, RULER_HEIGHT / 2)
     ctx.fillRect(Math.round(x), RULER_HEIGHT - 8, 1, 8)
+  }
+
+  // 메모 깃발: 눈금자 위쪽 (선택한 것을 맨 위에)
+  if (a.memos?.length) {
+    const ordered = [...a.memos].sort((p, q) => Number(p.id === a.selectedMemoId) - Number(q.id === a.selectedMemoId))
+    for (const m of ordered) {
+      const x = Math.round(tickToX(m.tick, pxPerTick, scrollLeft))
+      if (x < -FLAG.width || x > width) continue
+      const color = memoColor(m)
+      ctx.fillStyle = color
+      ctx.fillRect(x, FLAG.top, 1.5, RULER_HEIGHT - FLAG.top) // 깃대
+      ctx.beginPath()
+      ctx.moveTo(x + 1, FLAG.top)
+      ctx.lineTo(x + 1 + FLAG.width, FLAG.top + FLAG.height / 2 - 1)
+      ctx.lineTo(x + 1, FLAG.top + FLAG.height)
+      ctx.closePath()
+      ctx.fill()
+      if (m.id === a.selectedMemoId) {
+        ctx.strokeStyle = '#eceef4'
+        ctx.lineWidth = 1.2
+        ctx.stroke()
+        ctx.lineWidth = 1
+      }
+    }
   }
 
   // 재생 시작 위치: 눈금자 아래쪽 주황 삼각형

@@ -3,7 +3,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.routers import projects, stems, tracks
+from app.routers import effects, memos, projects, stems, tracks
 
 app = FastAPI(title="web-daw API")
 api = APIRouter(prefix="/api")
@@ -23,4 +23,6 @@ def health_db(db: Session = Depends(get_db)):
 api.include_router(projects.router)
 api.include_router(stems.router)
 api.include_router(tracks.router)
+api.include_router(effects.router)
+api.include_router(memos.router)
 app.include_router(api)

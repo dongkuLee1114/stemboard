@@ -1,27 +1,51 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import {
+  addEffect,
   clipBatch,
   createClip,
+  createMemo,
   createTrack,
+  deleteAllStems,
+  deleteEffect,
+  deleteMemo,
+  deleteStem,
   getProject,
+  reorderEffects,
+  translateMemo,
+  updateMemo,
+  updateEffect,
   updateProject,
   updateTrack,
   updateTrackStates,
   uploadStem,
   type Clip,
   type ClipBatchInput,
+  type Effect,
+  type EffectPatch,
+  type EffectType,
+  type LangCode,
+  type Memo,
+  type MemoPatch,
   type Plan,
   type ProjectDetail,
+  type ProjectPatch,
   type Stem,
   type Track,
   type TrackPatch,
 } from './api'
 import { AudioEngine } from './audio/engine'
+import { planRingMod, ringModSettings, toggleSidechain } from './audio/ringMod'
 import { BpmInput } from './components/BpmInput'
+import { EffectsPanel } from './components/EffectsPanel'
+import { MasterControl } from './components/MasterControl'
+import { MemoPanel, type NewMemoInput } from './components/MemoPanel'
+import { RingModPanel } from './components/RingModPanel'
 import { Playlist } from './components/Playlist'
 import { StemBrowser } from './components/StemBrowser'
 import { Transport } from './components/Transport'
 import { loadCurrentProject } from './currentProject'
+import { clipCountsByStem, withoutStems } from './stems'
+import { openTodoCount, type TargetSetting } from './memos'
 import { clipEndTick, snapUp } from './timeline/edit'
 import { findClip, removeClip, upsertClip, type ClipFields } from './timeline/preview'
 import { applyStateChanges, type StateChange } from './timeline/trackState'
@@ -52,6 +76,22 @@ function App() {
   return <Workspace project={project} setProject={setProject} />
 }
 
+/** 이 브라우저에만 기억하는 작은 설정 (이름, 번역 언어). 저장소를 못 쓰는 환경이면 그냥 넘어간다 */
+function remembered(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) ?? fallback
+  } catch {
+    return fallback
+  }
+}
+function remember(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // 저장 못 해도 지금 화면에서는 그대로 쓴다
+  }
+}
+
 /** 글자를 입력하는 칸에 포커스가 있으면 단축키를 쓰지 않는다 */
 const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement && target.closest('input:not([type=range]), select, textarea') !== null
@@ -63,10 +103,24 @@ interface WorkspaceProps {
 
 function Workspace({ project, setProject }: WorkspaceProps) {
   const [toast, setToast] = useState<string | null>(null)
+  /** 오류가 아닌 안내 (주황 테두리) */
+  const [notice, setNotice] = useState<string | null>(null)
   const [plan, setPlan] = useState<Plan>('free')
   const [grid, setGrid] = useState<Grid>('beat')
   const [uploading, setUploading] = useState<{ done: number; total: number } | null>(null)
   const tempId = useRef(-2) // 저장 전 임시 클립 id (-1은 드래그 미리보기용)
+  const [fxTrackId, setFxTrackId] = useState<number | null>(null)
+
+  // ---- 메모 ----
+  const [memoOpen, setMemoOpen] = useState(false)
+  const [selectedMemoId, setSelectedMemoId] = useState<number | null>(null)
+  const [author, setAuthor] = useState(() => remembered('web-daw:author', ''))
+  const [memoTarget, setMemoTarget] = useState<TargetSetting>(
+    () => remembered('web-daw:memo-target', 'auto') as TargetSetting,
+  )
+  const [translating, setTranslating] = useState<Set<number>>(new Set())
+  const fxTrack = project.tracks.find((t) => t.id === fxTrackId) ?? null
+  const effectsAllowed = plan === 'pro'
 
   // ---- 재생 ----
   const [engine] = useState(() => new AudioEngine())
@@ -97,6 +151,11 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     const timer = setTimeout(() => setToast(null), 4000)
     return () => clearTimeout(timer)
   }, [toast])
+  useEffect(() => {
+    if (!notice) return
+    const timer = setTimeout(() => setNotice(null), 3000)
+    return () => clearTimeout(timer)
+  }, [notice])
 
   // ---------- 재생 ----------
 
@@ -170,10 +229,15 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     engine.preload(project.stems)
   }, [engine, project.stems])
 
-  // 볼륨·팬·뮤트·솔로는 재생을 멈추지 않고 바로 반영
+  // 볼륨·팬·뮤트·솔로·이펙트·링 모듈·마스터는 재생을 멈추지 않고 바로 반영
+  // (Free 플랜이면 이펙트와 링 모듈은 소리에서 뺀다)
+  const rmSettings = useMemo(() => ringModSettings(project), [project])
+  const ringModActive = planRingMod(project.tracks, rmSettings, effectsAllowed).active
   useEffect(() => {
-    engine.setMix(project.tracks)
-  }, [engine, project.tracks])
+    engine.setMix(project.tracks, { proFeatures: effectsAllowed, masterDb: project.master_gain_db, ringMod: rmSettings })
+  }, [engine, project.tracks, effectsAllowed, project.master_gain_db, rmSettings])
+  const readMeter = useCallback(() => engine.readMeter(), [engine])
+  const getReduction = useCallback((effectId: number) => engine.gainReduction(effectId), [engine])
 
   // 재생 중에 클립 배치나 BPM이 바뀌면, 지금 위치에서 다시 예약해서 바뀐 내용을 들려준다
   const arrangement = useMemo(
@@ -212,10 +276,11 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     const entry = pending.get(track.id) ?? { patch: {}, timer: 0 }
     clearTimeout(entry.timer)
     entry.patch = { ...entry.patch, ...patch }
+    const savePlan = plan
     entry.timer = window.setTimeout(async () => {
       pending.delete(track.id)
       try {
-        await updateTrack(track.id, entry.patch)
+        await updateTrack(track.id, entry.patch, savePlan)
       } catch (err) {
         await resync(err)
       }
@@ -231,6 +296,198 @@ function Workspace({ project, setProject }: WorkspaceProps) {
       await updateTrackStates(project.id, changes)
     } catch (err) {
       await resync(err)
+    }
+  }
+
+  // ---------- 프로젝트 설정 (마스터 볼륨, 링 모듈) ----------
+
+  // 노브를 돌리는 동안은 소리·화면만 바꾸고 저장은 잠깐 모아서 한 번에
+  const pendingProjectSave = useRef<{ patch: ProjectPatch; timer: number }>({ patch: {}, timer: 0 })
+
+  function changeProject(patch: ProjectPatch) {
+    update((p) => ({ ...p, ...patch }))
+    const pending = pendingProjectSave.current
+    clearTimeout(pending.timer)
+    pending.patch = { ...pending.patch, ...patch }
+    const savePlan = plan
+    pending.timer = window.setTimeout(async () => {
+      const body = pending.patch
+      pending.patch = {}
+      try {
+        await updateProject(project.id, body, savePlan)
+      } catch (err) {
+        await resync(err)
+      }
+    }, 250)
+  }
+
+  // ---------- 이펙트 ----------
+
+  const setEffects = (trackId: number, fn: (effects: Effect[]) => Effect[]) =>
+    setTracks((ts) => ts.map((t) => (t.id === trackId ? { ...t, effects: fn(t.effects) } : t)))
+
+  const ordered = (effects: Effect[]) => [...effects].sort((a, b) => a.position - b.position || a.id - b.id)
+  const renumbered = (effects: Effect[]) => effects.map((e, position) => ({ ...e, position }))
+
+  async function addEffectAction(track: Track, type: EffectType) {
+    try {
+      const effect = await addEffect(track.id, type, plan)
+      setEffects(track.id, (es) => [...es, effect])
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  // 노브는 돌리는 동안 값이 계속 바뀌므로, 소리·화면은 바로 바꾸고 저장은 잠깐 모아서 한 번에
+  const pendingEffectSaves = useRef(new Map<number, { patch: EffectPatch; timer: number }>())
+
+  function changeEffect(effect: Effect, patch: EffectPatch) {
+    setEffects(effect.track_id, (es) =>
+      es.map((e) =>
+        e.id === effect.id
+          ? ({ ...e, enabled: patch.enabled ?? e.enabled, params: { ...e.params, ...patch.params } } as Effect)
+          : e,
+      ),
+    )
+    const pending = pendingEffectSaves.current
+    const entry = pending.get(effect.id) ?? { patch: {}, timer: 0 }
+    clearTimeout(entry.timer)
+    if (patch.enabled !== undefined) entry.patch.enabled = patch.enabled
+    if (patch.params) entry.patch.params = { ...entry.patch.params, ...patch.params }
+    const savePlan = plan
+    entry.timer = window.setTimeout(async () => {
+      pending.delete(effect.id)
+      try {
+        await updateEffect(effect.id, entry.patch, savePlan)
+      } catch (err) {
+        await resync(err)
+      }
+    }, 250)
+    pending.set(effect.id, entry)
+  }
+
+  async function removeEffect(effect: Effect) {
+    clearTimeout(pendingEffectSaves.current.get(effect.id)?.timer)
+    pendingEffectSaves.current.delete(effect.id)
+    setEffects(effect.track_id, (es) => renumbered(ordered(es).filter((e) => e.id !== effect.id)))
+    try {
+      await deleteEffect(effect.id)
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  async function moveEffect(track: Track, effect: Effect, delta: -1 | 1) {
+    const list = ordered(track.effects)
+    const from = list.findIndex((e) => e.id === effect.id)
+    const to = from + delta
+    if (from < 0 || to < 0 || to >= list.length) return
+    const [moved] = list.splice(from, 1)
+    list.splice(to, 0, moved)
+    setEffects(track.id, () => renumbered(list))
+    try {
+      await reorderEffects(track.id, list.map((e) => e.id))
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  // ---------- 스템 삭제 ----------
+
+  const clipCounts = useMemo(() => clipCountsByStem(project), [project])
+
+  /** 스템 하나 삭제: 그 스템을 쓰는 클립도 함께 (화면은 바로, 서버는 뒤에서) */
+  async function deleteStemAction(stem: Stem) {
+    engine.forget([stem.id])
+    update((p) => withoutStems(p, new Set([stem.id])))
+    try {
+      await deleteStem(stem.id)
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  /** 전체 삭제. withTracks면 트랙(믹서·이펙트 설정 포함)도 */
+  async function deleteAllStemsAction(withTracks: boolean) {
+    const ids = new Set(project.stems.map((s) => s.id))
+    engine.forget(ids)
+    if (withTracks) {
+      // 곧 사라질 트랙·이펙트의 저장 대기를 취소 (없는 트랙에 저장하려다 오류가 나지 않게)
+      for (const pending of [pendingTrackSaves.current, pendingEffectSaves.current]) {
+        for (const { timer } of pending.values()) clearTimeout(timer)
+        pending.clear()
+      }
+      setFxTrackId(null)
+    }
+    update((p) => withoutStems(p, ids, withTracks))
+    try {
+      const done = await deleteAllStems(project.id, withTracks)
+      setNotice(
+        `스템 ${done.stems}개, 클립 ${done.clips}개${done.tracks ? `, 트랙 ${done.tracks}개` : ''}를 지웠어요`,
+      )
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  // ---------- 메모 ----------
+
+  const setMemos = (fn: (memos: Memo[]) => Memo[]) => update((p) => ({ ...p, memos: fn(p.memos) }))
+  const replaceMemo = (memo: Memo) => setMemos((ms) => ms.map((m) => (m.id === memo.id ? memo : m)))
+
+  /** 새 메모. tick이 없으면 재생 시작 위치에 (오른쪽 패널에서 쓸 때) */
+  async function addMemoAction(input: NewMemoInput & { tick?: number }) {
+    try {
+      const memo = await createMemo(project.id, {
+        ...input,
+        tick: input.tick ?? startTick,
+        author: author.trim() || '익명',
+      })
+      setMemos((ms) => [...ms, memo])
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  async function updateMemoAction(memo: Memo, patch: MemoPatch) {
+    // 내용을 고치면 예전 번역은 서버에서도 숨겨진다
+    replaceMemo({ ...memo, ...patch, translations: patch.text !== undefined ? [] : memo.translations })
+    try {
+      replaceMemo(await updateMemo(memo.id, patch))
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  async function deleteMemoAction(memo: Memo) {
+    setMemos((ms) => ms.filter((m) => m.id !== memo.id))
+    if (selectedMemoId === memo.id) setSelectedMemoId(null)
+    try {
+      await deleteMemo(memo.id)
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  async function translateMemoAction(memo: Memo, target: LangCode) {
+    setTranslating((s) => new Set(s).add(memo.id))
+    try {
+      const result = await translateMemo(memo.id, target)
+      setMemos((ms) =>
+        ms.map((m) =>
+          m.id === memo.id && m.text === memo.text
+            ? { ...m, translations: [...m.translations.filter((t) => t.lang !== target), { lang: target, text: result.text }] }
+            : m,
+        ),
+      )
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : '번역하지 못했습니다')
+    } finally {
+      setTranslating((s) => {
+        const next = new Set(s)
+        next.delete(memo.id)
+        return next
+      })
     }
   }
 
@@ -394,6 +651,29 @@ function Workspace({ project, setProject }: WorkspaceProps) {
             업로드 중 {uploading.done}/{uploading.total}
           </span>
         )}
+        <div className="topbar-right">
+          <button
+            className={`memo-button ${memoOpen ? 'open' : ''}`}
+            aria-pressed={memoOpen}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setMemoOpen((o) => !o)}
+            title="메모 · 할 일"
+          >
+            메모
+            {openTodoCount(project.memos) > 0 && <span className="memo-badge">{openTodoCount(project.memos)}</span>}
+          </button>
+          <RingModPanel
+            settings={rmSettings}
+            tracks={project.tracks}
+            plan={plan}
+            onChange={changeProject}
+          />
+          <MasterControl
+            valueDb={project.master_gain_db}
+            onChange={(db) => changeProject({ master_gain_db: db })}
+            readMeter={readMeter}
+          />
+        </div>
         <div className="plan-toggle" role="radiogroup" aria-label="플랜">
           {(['free', 'pro'] as const).map((p) => (
             <button
@@ -409,13 +689,16 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         </div>
       </header>
 
-      <div className="workspace">
+      <div className={`workspace ${memoOpen ? 'with-memos' : ''}`}>
         <StemBrowser
           projectId={project.id}
           stems={project.stems}
           plan={plan}
           onUploaded={(stem) => update((p) => ({ ...p, stems: [...p.stems, stem] }))}
           onPlace={(stem) => void placeStem(stem)}
+          clipCounts={clipCounts}
+          onDelete={(stem) => void deleteStemAction(stem)}
+          onDeleteAll={(withTracks) => void deleteAllStemsAction(withTracks)}
         />
         <Playlist
           tracks={project.tracks}
@@ -429,16 +712,76 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           onDropStem={(stemId, trackIndex, tick) => void dropStem(stemId, trackIndex, tick)}
           onTrackChange={changeTrack}
           onTrackStates={(changes) => void changeTrackStates(changes)}
+          fxTrackId={fxTrack?.id ?? null}
+          effectsAllowed={effectsAllowed}
+          onToggleEffects={(track) => setFxTrackId((id) => (id === track.id ? null : track.id))}
+          ringModActive={ringModActive}
+          memos={project.memos}
+          selectedMemoId={selectedMemoId}
+          onMemoSelect={setSelectedMemoId}
+          onMemoCreate={(memo) => void addMemoAction(memo)}
+          onMemoUpdate={(memo, patch) => void updateMemoAction(memo, patch)}
+          onMemoDelete={(memo) => void deleteMemoAction(memo)}
+          onMemoTranslate={(memo, lang) => void translateMemoAction(memo, lang)}
+          memoTarget={memoTarget}
+          translating={translating}
+          onToggleSidechain={(track) => changeTrack(track, toggleSidechain(track))}
+          onToggleRingMod={(track) => changeTrack(track, { ring_mod: !track.ring_mod })}
           playing={playing}
           startTick={startTick}
           positionTick={positionTick}
           onSeek={seek}
         />
+        {memoOpen && (
+          <MemoPanel
+            memos={project.memos}
+            tracks={project.tracks}
+            tempo={tempo}
+            draftTick={startTick}
+            selectedId={selectedMemoId}
+            author={author}
+            onAuthorChange={(name) => {
+              setAuthor(name)
+              remember('web-daw:author', name)
+            }}
+            target={memoTarget}
+            onTargetChange={(t) => {
+              setMemoTarget(t)
+              remember('web-daw:memo-target', t)
+            }}
+            translating={translating}
+            onAdd={(memo) => void addMemoAction(memo)}
+            onUpdate={(memo, patch) => void updateMemoAction(memo, patch)}
+            onDelete={(memo) => void deleteMemoAction(memo)}
+            onTranslate={(memo, target) => void translateMemoAction(memo, target)}
+            onSelect={setSelectedMemoId}
+            onSeek={seek}
+            onClose={() => setMemoOpen(false)}
+          />
+        )}
       </div>
+
+      {fxTrack && (
+        <EffectsPanel
+          track={fxTrack}
+          plan={plan}
+          getReduction={getReduction}
+          onAdd={(type) => void addEffectAction(fxTrack, type)}
+          onChange={changeEffect}
+          onDelete={(effect) => void removeEffect(effect)}
+          onMove={(effect, delta) => void moveEffect(fxTrack, effect, delta)}
+          onClose={() => setFxTrackId(null)}
+        />
+      )}
 
       {toast && (
         <div className="toast" role="alert" onClick={() => setToast(null)}>
           {toast}
+        </div>
+      )}
+      {notice && !toast && (
+        <div className="toast ok" role="status" onClick={() => setNotice(null)}>
+          {notice}
         </div>
       )}
     </div>

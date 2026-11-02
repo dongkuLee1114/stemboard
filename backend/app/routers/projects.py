@@ -2,8 +2,10 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.deps import get_plan, require_pro_for
 from app.models import Project
-from app.schemas import ProjectCreate, ProjectDetail, ProjectOut, ProjectUpdate
+from app.plans import Plan
+from app.schemas import RING_MOD_FIELDS, ProjectCreate, ProjectDetail, ProjectOut, ProjectUpdate
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -30,9 +32,13 @@ def read_project(project_id: int, db: Session = Depends(get_db)):
 
 
 @router.patch("/{project_id}", response_model=ProjectOut)
-def update_project(project_id: int, body: ProjectUpdate, db: Session = Depends(get_db)):
+def update_project(
+    project_id: int, body: ProjectUpdate, db: Session = Depends(get_db), plan: Plan = Depends(get_plan)
+):
     project = get_project_or_404(project_id, db)
-    for field, value in body.model_dump(exclude_unset=True).items():
+    changes = body.model_dump(exclude_unset=True)
+    require_pro_for(RING_MOD_FIELDS, set(changes), plan, "링 모듈레이션")
+    for field, value in changes.items():
         if value is None:
             raise HTTPException(422, f"{field}는 비울 수 없습니다")
         setattr(project, field, value)

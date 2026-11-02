@@ -1,10 +1,49 @@
 import { stemAudioUrl, type Stem, type Track } from '../api'
 import { secondsToTicks } from '../timeline/time'
-import { planPlayback, trackGain, type ScheduledClip } from './schedule'
+import { BUTTERWORTH_Q_DB, activeEffects, compensationDelays } from './dsp'
+import { createEffectUnit, type EffectUnit } from './effects'
+import { ENVELOPE_PROCESSOR } from './envelope'
+// 오디오 스레드에서 도는 엔벨로프 처리기. Vite가 따로 묶어서 주소(URL)만 준다
+import envelopeWorkletUrl from './envelope.worklet.ts?worker&url'
+import { planRingMod, rectifierCurve, type RingModSettings } from './ringMod'
+import { dbToGain, planPlayback, trackGain, type ScheduledClip } from './schedule'
 
 interface TrackNodes {
+  /** 클립 소리가 들어오는 입구 */
+  input: GainNode
+  /** 지금 소리에 걸려 있는 이펙트 (이펙트 id → 노드 묶음) */
+  units: Map<number, EffectUnit>
+  /** 지금 연결된 이펙트 순서. 바뀌었을 때만 다시 연결한다 */
+  chainKey: string
+  /** 지연 보정용 (다른 트랙의 컴프 때문에 늦어지는 만큼 이 트랙도 늦춘다) */
+  delay: DelayNode
+  latency: number
+  /** 링 모듈 사이드체인(RMSC): 기본 볼륨 1에 '−Mix × |SC|'가 더해진다 */
+  rmGain: GainNode
+  /** SC 신호가 rmGain에 꽂혀 있는지 */
+  rmConnected: boolean
+  /** SC: 모듈레이터로 보내는 양 (0 또는 1, 페이더 앞) */
+  scSend: GainNode
   gain: GainNode
   pan: StereoPannerNode
+}
+
+/** 마스터 미터용 */
+interface Meter {
+  analysers: [AnalyserNode, AnalyserNode]
+  data: Float32Array<ArrayBuffer>
+}
+
+export interface MixOptions {
+  /** Pro 기능(이펙트, 링 모듈레이션)을 소리에 적용할지. Free면 false */
+  proFeatures: boolean
+  masterDb: number
+  ringMod: RingModSettings
+}
+
+export interface MeterReading {
+  /** 채널별 최근 피크 (배율, 1 = 0 dBFS) */
+  peaks: [number, number]
 }
 
 /** 볼륨·팬을 바꿀 때 '틱' 소리가 나지 않도록 아주 짧게 부드럽게 바꾼다 (초) */
@@ -12,9 +51,16 @@ const SMOOTHING = 0.015
 /** 재생 버튼을 누른 뒤 실제 소리가 시작되기까지 여유 (모든 클립을 같은 시각에 맞추기 위해) */
 const START_DELAY = 0.06
 
+/** 지연 보정으로 늦출 수 있는 최대 시간 (초). 컴프 10개여도 0.06초 */
+const MAX_COMPENSATION = 1
+
 /**
  * 오디오 그래프:
- *   클립(AudioBufferSourceNode) → 트랙 볼륨(Gain) → 트랙 팬(StereoPanner) → 마스터(Gain) → 스피커
+ *   클립(AudioBufferSourceNode) → 트랙 입구 → 이펙트 체인(EQ, 컴프 …) → 지연 보정(Delay)
+ *     ├→ RMSC 볼륨 → 트랙 볼륨(Gain) → 트랙 팬(StereoPanner) → 마스터(Gain) → 스피커
+ *     └→ SC 보내기 → SC 버스 → × Drive → |x| → Attack/Release → LPF → × (−Mix) ─(RM 트랙의 RMSC 볼륨 자리로)
+ *
+ * SC는 지연 보정 뒤에서 보내서, 컴프가 걸린 트랙끼리도 모듈레이터와 소리가 정확히 맞물린다.
  *
  * 재생은 '예약' 방식이다. 재생을 누르는 순간 모든 클립의 시작 시각을 오디오 시계 기준으로
  * 한꺼번에 예약해서, 클립끼리 샘플 단위로 정확히 맞물린다 (자바스크립트 타이머 오차와 무관).
@@ -31,19 +77,83 @@ export class AudioEngine {
   private startCtxTime = 0
   private startTick = 0
   private bpm = 120
+  private options: MixOptions = {
+    proFeatures: false,
+    masterDb: 0,
+    ringMod: { on: true, mix: 1, driveDb: 0, lpfHz: 20000, attackMs: 0, releaseMs: 0 },
+  }
+  /** Attack/Release 엔벨로프 처리기 (불러오기 전이나 실패하면 null → 엔벨로프 없이 순수 RMSC) */
+  private envelope: AudioWorkletNode | null = null
+  private envelopeReady: Promise<void> = Promise.resolve()
+  private modBus: GainNode | null = null
+  private modDrive: GainNode | null = null
+  private modLpf: BiquadFilterNode | null = null
+  private modOut: GainNode | null = null
+  private meter: Meter | null = null
+  /** 이펙트 때문에 전체 소리가 늦어지는 시간 (초). 재생 위치 표시를 그만큼 늦춘다 */
+  private latency = 0
+
+  /** createContext: 테스트에서 소리 없는 오프라인 오디오 시계로 바꿔 끼울 때 */
+  private createContext: () => AudioContext
+
+  constructor(createContext = () => new AudioContext({ latencyHint: 'interactive' })) {
+    this.createContext = createContext
+  }
 
   /** 오디오 시계. 브라우저 정책상 사용자 조작(클릭·키) 안에서 처음 만들어야 소리가 난다 */
   context(): AudioContext {
     if (!this.ctx) {
-      this.ctx = new AudioContext({ latencyHint: 'interactive' })
-      this.master = this.ctx.createGain()
-      this.master.connect(this.ctx.destination)
+      const ctx = this.createContext()
+      this.ctx = ctx
+      this.master = ctx.createGain()
+      this.master.gain.value = dbToGain(this.options.masterDb)
+      this.master.connect(ctx.destination)
+
+      // 마스터 미터: 왼쪽·오른쪽을 나눠서 각각 파형을 읽는다 (소리 경로에는 영향 없음)
+      const splitter = ctx.createChannelSplitter(2)
+      const analysers: [AnalyserNode, AnalyserNode] = [ctx.createAnalyser(), ctx.createAnalyser()]
+      this.master.connect(splitter)
+      analysers.forEach((a, i) => {
+        a.fftSize = 2048
+        splitter.connect(a, i)
+      })
+      this.meter = { analysers, data: new Float32Array(2048) }
+
+      // SC 버스: SC 트랙들의 소리가 모여서 '깎을 양'이 된다 (× Drive → 정류 → LPF → × −Mix)
+      this.modBus = ctx.createGain()
+      this.modDrive = ctx.createGain()
+      const rectifier = ctx.createWaveShaper()
+      rectifier.curve = rectifierCurve() // 입력이 1을 넘으면 1에 붙는다 → 0 아래로 깎이지 않음
+      this.modLpf = ctx.createBiquadFilter()
+      this.modLpf.type = 'lowpass'
+      this.modLpf.Q.value = BUTTERWORTH_Q_DB
+      this.modOut = ctx.createGain()
+      this.modOut.gain.value = 0
+      this.modBus.connect(this.modDrive).connect(rectifier).connect(this.modLpf).connect(this.modOut)
+
+      // 엔벨로프 처리기를 불러오면 정류기와 LPF 사이에 끼운다
+      this.envelopeReady = ctx.audioWorklet
+        .addModule(envelopeWorkletUrl)
+        .then(() => {
+          const envelope = new AudioWorkletNode(ctx, ENVELOPE_PROCESSOR, { outputChannelCount: [1] })
+          rectifier.disconnect()
+          rectifier.connect(envelope).connect(this.modLpf!)
+          this.envelope = envelope
+          this.applyEnvelope()
+        })
+        .catch((err) => console.warn('Attack/Release 처리기를 불러오지 못해 순수 RMSC로 동작합니다', err))
     }
     return this.ctx
   }
 
   get ready() {
     return this.ctx !== null
+  }
+
+  /** 오디오 처리기(Attack/Release)까지 준비될 때까지 기다린다 */
+  async whenReady() {
+    this.context()
+    await this.envelopeReady
   }
 
   get isPlaying() {
@@ -67,6 +177,11 @@ export class AudioEngine {
     return p
   }
 
+  /** 지운 스템의 오디오를 메모리에서 뺀다 */
+  forget(stemIds: Iterable<number>) {
+    for (const id of stemIds) this.buffers.delete(id)
+  }
+
   /** 미리 받아두기 (재생 버튼을 눌렀을 때 기다리지 않도록). 오디오 시계가 생긴 뒤에만 */
   preload(stems: Pick<Stem, 'id'>[]) {
     if (!this.ctx) return
@@ -76,7 +191,7 @@ export class AudioEngine {
   /** 지금 재생 위치 (틱) */
   positionTick(): number {
     if (!this.playing || !this.ctx) return this.startTick
-    const elapsed = Math.max(0, this.ctx.currentTime - this.startCtxTime)
+    const elapsed = Math.max(0, this.ctx.currentTime - this.startCtxTime - this.latency)
     return this.startTick + secondsToTicks(elapsed, this.bpm)
   }
 
@@ -89,6 +204,7 @@ export class AudioEngine {
     const ctx = this.context()
     const token = ++this.playToken
     await ctx.resume()
+    await this.envelopeReady
 
     const buffers = await this.loadAll(tracks)
     if (token !== this.playToken) return false // 기다리는 동안 정지/다른 재생 요청이 왔음
@@ -117,10 +233,41 @@ export class AudioEngine {
     if (atTick !== undefined) this.startTick = atTick
   }
 
-  /** 트랙 볼륨·팬·뮤트·솔로를 바로 반영 (재생을 멈추지 않음) */
-  setMix(tracks: Track[]) {
+  /**
+   * 트랙 볼륨·팬·뮤트·솔로·이펙트를 바로 반영 (재생을 멈추지 않음).
+   * effectsAllowed가 false(Free 플랜)면 이펙트는 그대로 두고 소리에서만 뺀다.
+   */
+  setMix(tracks: Track[], options: MixOptions) {
+    this.options = options
     if (!this.ctx) return
+    this.master!.gain.setTargetAtTime(dbToGain(options.masterDb), this.ctx.currentTime, SMOOTHING)
     this.syncTracks(tracks)
+  }
+
+  /** 마스터 미터 값 (최근 약 0.04초 동안의 채널별 피크). 오디오 시계가 없으면 null */
+  readMeter(): MeterReading | null {
+    if (!this.meter) return null
+    const { analysers, data } = this.meter
+    const peaks = analysers.map((a) => {
+      a.getFloatTimeDomainData(data)
+      let peak = 0
+      for (let i = 0; i < data.length; i++) {
+        const v = Math.abs(data[i])
+        if (v > peak) peak = v
+      }
+      return peak
+    }) as [number, number]
+    return { peaks }
+  }
+
+  /** 컴프레서가 지금 줄이고 있는 양 (dB, 0 또는 음수). 재생 중이 아니거나 소리에 안 걸려 있으면 0 */
+  gainReduction(effectId: number): number {
+    if (!this.playing) return 0 // 멈춘 뒤에도 컴프는 마지막 값을 들고 있다
+    for (const nodes of this.trackNodes.values()) {
+      const unit = nodes.units.get(effectId)
+      if (unit) return unit.reduction()
+    }
+    return 0
   }
 
   // ---------- 내부 ----------
@@ -166,7 +313,7 @@ export class AudioEngine {
     const src = ctx.createBufferSource()
     src.buffer = buffer
     src.playbackRate.value = p.rate
-    src.connect(this.trackNodes.get(p.trackId)!.gain)
+    src.connect(this.trackNodes.get(p.trackId)!.input)
     src.onended = () => src.disconnect() // 다 재생됐거나 멈춘 소스는 그래프에서 뗀다
     // start(언제, 원본 몇 초부터, 원본 몇 초 분량)
     src.start(t0 + p.when, p.offset, p.duration)
@@ -194,26 +341,128 @@ export class AudioEngine {
     for (const track of tracks) {
       alive.add(track.id)
       const volume = trackGain(track)
-      const nodes = this.trackNodes.get(track.id)
+      let nodes = this.trackNodes.get(track.id)
       if (!nodes) {
         // 새 트랙은 처음부터 정확한 값으로 (부드럽게 바꾸면 첫 소리가 잠깐 새어 나온다)
+        const input = ctx.createGain()
+        const delay = ctx.createDelay(MAX_COMPENSATION)
+        const rmGain = ctx.createGain()
+        const scSend = ctx.createGain()
         const gain = ctx.createGain()
         const pan = ctx.createStereoPanner()
+        scSend.gain.value = 0
         gain.gain.value = volume
         pan.pan.value = track.pan
+        input.connect(delay)
+        delay.connect(rmGain).connect(gain)
+        delay.connect(scSend).connect(this.modBus!)
         gain.connect(pan).connect(this.master!)
-        this.trackNodes.set(track.id, { gain, pan })
-        continue
+        nodes = {
+          input,
+          units: new Map(),
+          chainKey: '',
+          delay,
+          latency: 0,
+          rmGain,
+          rmConnected: false,
+          scSend,
+          gain,
+          pan,
+        }
+        this.trackNodes.set(track.id, nodes)
+      } else {
+        nodes.gain.gain.setTargetAtTime(volume, ctx.currentTime, SMOOTHING)
+        nodes.pan.pan.setTargetAtTime(track.pan, ctx.currentTime, SMOOTHING)
       }
-      nodes.gain.gain.setTargetAtTime(volume, ctx.currentTime, SMOOTHING)
-      nodes.pan.pan.setTargetAtTime(track.pan, ctx.currentTime, SMOOTHING)
+      this.syncEffects(nodes, track)
     }
 
     for (const [id, nodes] of this.trackNodes) {
       if (alive.has(id)) continue
-      nodes.gain.disconnect()
-      nodes.pan.disconnect()
+      nodes.input.disconnect()
+      for (const unit of nodes.units.values()) unit.dispose()
+      if (nodes.rmConnected) this.modOut!.disconnect(nodes.rmGain.gain)
+      for (const n of [nodes.delay, nodes.rmGain, nodes.scSend, nodes.gain, nodes.pan]) n.disconnect()
       this.trackNodes.delete(id)
     }
+
+    this.syncRingMod(tracks)
+
+    // 지연 보정: 가장 늦는 트랙에 다른 트랙들을 맞춘다
+    const { total, delays } = compensationDelays(new Map([...this.trackNodes].map(([id, n]) => [id, n.latency])))
+    for (const [id, nodes] of this.trackNodes) nodes.delay.delayTime.value = delays.get(id) ?? 0
+    this.latency = total
+  }
+
+  /**
+   * 트랙의 이펙트 체인을 맞춘다. 설정값만 바뀌면 노드는 그대로 두고 값만 부드럽게 바꾸고,
+   * 이펙트가 추가·삭제·켜짐/꺼짐·순서 변경되면 그때만 다시 연결한다.
+   */
+  private syncEffects(nodes: TrackNodes, track: Track) {
+    const ctx = this.ctx!
+    const effects = activeEffects(track, this.options.proFeatures)
+
+    const keep = new Set(effects.map((e) => e.id))
+    for (const [id, unit] of nodes.units) {
+      if (keep.has(id)) continue
+      unit.dispose()
+      nodes.units.delete(id)
+    }
+    for (const effect of effects) {
+      const unit = nodes.units.get(effect.id)
+      if (unit && unit.type === effect.type) {
+        unit.update(effect.params, true)
+      } else {
+        unit?.dispose()
+        nodes.units.set(effect.id, createEffectUnit(ctx, effect))
+      }
+    }
+
+    const key = effects.map((e) => `${e.id}:${e.type}`).join(',')
+    if (key === nodes.chainKey) return
+    // 입구 → 이펙트1 → 이펙트2 … → 지연 보정 (같은 순간에 끊고 이어서 소리가 비지 않는다)
+    nodes.input.disconnect()
+    let tail: AudioNode = nodes.input
+    for (const effect of effects) {
+      const unit = nodes.units.get(effect.id)!
+      unit.output.disconnect()
+      tail.connect(unit.input)
+      tail = unit.output
+    }
+    tail.connect(nodes.delay)
+    nodes.chainKey = key
+    nodes.latency = effects.reduce((sum, e) => sum + nodes.units.get(e.id)!.latency, 0)
+  }
+
+  /** 링 모듈레이션 사이드체인 연결을 트랙 상태·설정에 맞춘다 */
+  private syncRingMod(tracks: Track[]) {
+    const ctx = this.ctx!
+    const now = ctx.currentTime
+    const plan = planRingMod(tracks, this.options.ringMod, this.options.proFeatures)
+
+    this.modDrive!.gain.setTargetAtTime(plan.drive, now, SMOOTHING)
+    this.modOut!.gain.setTargetAtTime(-plan.depth, now, SMOOTHING)
+    this.modLpf!.frequency.setTargetAtTime(Math.min(plan.lpfHz, ctx.sampleRate * 0.49), now, SMOOTHING)
+    this.applyEnvelope()
+
+    for (const [id, nodes] of this.trackNodes) {
+      const rm = plan.tracks.get(id)
+      if (!rm) continue
+      nodes.scSend.gain.setTargetAtTime(rm.send ? 1 : 0, now, SMOOTHING)
+      if (rm.affected && !nodes.rmConnected) {
+        this.modOut!.connect(nodes.rmGain.gain)
+        nodes.rmConnected = true
+      } else if (!rm.affected && nodes.rmConnected) {
+        this.modOut!.disconnect(nodes.rmGain.gain)
+        nodes.rmConnected = false
+      }
+    }
+  }
+
+  private applyEnvelope() {
+    if (!this.envelope || !this.ctx) return
+    const { attackMs, releaseMs } = this.options.ringMod
+    this.envelope.parameters.get('attack')!.setValueAtTime(attackMs / 1000, this.ctx.currentTime)
+    this.envelope.parameters.get('release')!.setValueAtTime(releaseMs / 1000, this.ctx.currentTime)
   }
 }

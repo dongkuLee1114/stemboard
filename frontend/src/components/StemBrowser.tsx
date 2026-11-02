@@ -1,8 +1,9 @@
-import { useRef, useState, type ChangeEvent, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import { stemAudioUrl, uploadStem, type Plan, type Stem } from '../api'
 import { stemHue } from '../timeline/draw'
 import { STEM_DRAG_TYPE } from './Playlist'
 import { formatBitDepth, formatDuration, formatSampleRate } from '../format'
+import { TrashIcon } from './icons'
 
 interface Props {
   projectId: number
@@ -10,16 +11,37 @@ interface Props {
   plan: Plan
   onUploaded: (stem: Stem) => void
   onPlace: (stem: Stem) => void
+  /** 스템마다 몇 개의 클립이 쓰고 있는지 (삭제 안내용) */
+  clipCounts: Map<number, number>
+  /** 스템 하나 삭제 (그 스템의 클립도 함께) */
+  onDelete: (stem: Stem) => void
+  /** 전체 삭제. withTracks면 트랙도 지운다 */
+  onDeleteAll: (withTracks: boolean) => void
 }
+
+/** 휴지통을 한 번 누르면 '삭제' 확인 상태가 되고, 이 시간 안에 한 번 더 눌러야 지워진다 */
+const CONFIRM_MS = 3000
 
 type Pending =
   | { key: number; file: File; status: 'uploading' }
   | { key: number; file: File; status: 'error'; message: string }
 
-export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace }: Props) {
+export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace, clipCounts, onDelete, onDeleteAll }: Props) {
   const [pending, setPending] = useState<Pending[]>([])
   const [dragging, setDragging] = useState(false)
   const nextKey = useRef(0)
+  /** 한 번 눌러서 '삭제' 확인을 기다리는 스템 */
+  const [armed, setArmed] = useState<number | null>(null)
+  const [confirmAll, setConfirmAll] = useState(false)
+  const [withTracks, setWithTracks] = useState(false)
+
+  useEffect(() => {
+    if (armed === null) return
+    const timer = setTimeout(() => setArmed(null), CONFIRM_MS)
+    return () => clearTimeout(timer)
+  }, [armed])
+
+  const totalClips = [...clipCounts.values()].reduce((a, b) => a + b, 0)
 
   /** 파일 하나 올리기. 실패하면 목록에 남겨서 '다시 시도'할 수 있게 한다 */
   async function uploadOne(file: File, key: number) {
@@ -68,6 +90,39 @@ export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace }: Pro
         <span>{plan === 'free' ? '44.1kHz · 16/24-bit' : '최대 192kHz · 32-bit float'}</span>
       </label>
 
+      {stems.length > 0 && (
+        <div className="stem-tools">
+          <span>스템 {stems.length}개</span>
+          <button className="link danger" onClick={() => setConfirmAll(true)} disabled={confirmAll}>
+            전체 삭제
+          </button>
+        </div>
+      )}
+      {confirmAll && stems.length > 0 && (
+        <div className="confirm-box" role="alertdialog" aria-label="스템 전체 삭제">
+          <p>
+            스템 <strong>{stems.length}개</strong>와 클립 <strong>{totalClips}개</strong>를 모두 지워요. 되돌릴 수 없어요.
+          </p>
+          <label>
+            <input type="checkbox" checked={withTracks} onChange={(e) => setWithTracks(e.target.checked)} />
+            트랙도 지우기 (볼륨·팬·이펙트 설정 포함)
+          </label>
+          <div className="confirm-actions">
+            <button
+              className="danger-button"
+              onClick={() => {
+                onDeleteAll(withTracks)
+                setConfirmAll(false)
+                setWithTracks(false)
+              }}
+            >
+              모두 삭제
+            </button>
+            <button onClick={() => setConfirmAll(false)}>취소</button>
+          </div>
+        </div>
+      )}
+
       {pending.map((p) => (
         <div key={p.key} className={`pending ${p.status}`}>
           <div className="stem-name">{p.file.name}</div>
@@ -105,6 +160,31 @@ export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace }: Pro
               <button onClick={() => onPlace(stem)} title="선택한 트랙 끝에 배치">
                 배치
               </button>
+              {armed === stem.id ? (
+                <button
+                  className="danger-button stem-delete armed"
+                  onClick={() => {
+                    setArmed(null)
+                    onDelete(stem)
+                  }}
+                  title="한 번 더 누르면 지워져요"
+                >
+                  삭제
+                </button>
+              ) : (
+                <button
+                  className="stem-delete"
+                  onClick={() => setArmed(stem.id)}
+                  aria-label={`${stem.original_filename} 삭제`}
+                  title={
+                    clipCounts.get(stem.id)
+                      ? `삭제 (이 스템을 쓰는 클립 ${clipCounts.get(stem.id)}개도 함께 지워져요)`
+                      : '삭제'
+                  }
+                >
+                  <TrashIcon />
+                </button>
+              )}
             </div>
             <div className="stem-meta">
               {formatSampleRate(stem.sample_rate)} · {formatBitDepth(stem.subtype)} ·{' '}

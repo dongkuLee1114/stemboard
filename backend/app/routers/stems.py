@@ -3,20 +3,23 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
-from sqlalchemy import exists, select
+import logging
+
+from sqlalchemy import delete, exists, func, select
 from sqlalchemy.orm import Session
 
 from app.audio import InvalidAudioError, probe
 from app.db import get_db
 from app.deps import get_plan, get_storage
-from app.models import Clip, Stem, StretchMode
+from app.models import Clip, Stem, StretchMode, Track
 from app.peaks import SAMPLES_PER_PEAK, compute_peaks, peaks_key
 from app.plans import Plan, PlanLimitError, check_upload
 from app.routers.projects import get_project_or_404
-from app.schemas import StemOut, StemUpdate
+from app.schemas import StemOut, StemsDeleted, StemUpdate
 from app.storage import Storage, sha256_of, stem_key
 
 router = APIRouter(tags=["stems"])
+log = logging.getLogger(__name__)
 
 
 def clean_filename(name: str | None) -> str:
@@ -191,3 +194,56 @@ def read_stem_peaks(
     with storage.open(key) as f:
         data = f.read()
     return Response(data, media_type="application/octet-stream", headers=headers)
+
+
+# ---------- 삭제 ----------
+
+
+def remove_unused_files(digests: set[str], db: Session, storage: Storage) -> None:
+    """지운 스템의 오디오·피크 파일을, 더 이상 그 내용을 쓰는 스템이 없을 때만 지운다.
+
+    같은 파일을 여러 번(다른 프로젝트 포함) 올리면 파일 하나를 같이 쓰기 때문에 바로 지우면 안 된다.
+    DB 커밋이 끝난 뒤에 부른다. 파일을 못 지워도(윈도우에서 재생 중인 파일 등) 삭제는 성공으로 치고
+    파일만 남겨 둔다 — 쓰는 스템이 없는 파일은 소리에 영향이 없다.
+    """
+    still_used = set(db.scalars(select(Stem.sha256).where(Stem.sha256.in_(digests))))
+    for digest in digests - still_used:
+        for key in (stem_key(digest), peaks_key(digest)):
+            try:
+                storage.delete(key)
+            except OSError as e:
+                log.warning("스템 파일을 지우지 못했습니다 (%s): %s", key, e)
+
+
+@router.delete("/stems/{stem_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_stem(stem_id: int, db: Session = Depends(get_db), storage: Storage = Depends(get_storage)):
+    """스템 삭제. 이 스템을 쓰는 클립도 함께 지워진다."""
+    stem = get_stem_or_404(stem_id, db)
+    digest = stem.sha256
+    db.execute(delete(Clip).where(Clip.stem_id == stem.id))
+    db.delete(stem)
+    db.commit()
+    remove_unused_files({digest}, db, storage)
+
+
+@router.delete("/projects/{project_id}/stems", response_model=StemsDeleted)
+def delete_all_stems(
+    project_id: int,
+    with_tracks: bool = False,
+    db: Session = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+):
+    """프로젝트의 스템 전체 삭제 (클립도 전부). with_tracks=true면 트랙(믹서·이펙트 설정 포함)도 지운다."""
+    project = get_project_or_404(project_id, db)
+    stem_ids = select(Stem.id).where(Stem.project_id == project.id)
+    digests = set(db.scalars(select(Stem.sha256).where(Stem.project_id == project.id)))
+    clips = db.scalar(select(func.count()).select_from(Clip).where(Clip.stem_id.in_(stem_ids)))
+
+    db.execute(delete(Clip).where(Clip.stem_id.in_(stem_ids)))
+    stems = db.execute(delete(Stem).where(Stem.project_id == project.id)).rowcount
+    tracks = 0
+    if with_tracks:
+        tracks = db.execute(delete(Track).where(Track.project_id == project.id)).rowcount
+    db.commit()
+    remove_unused_files(digests, db, storage)
+    return StemsDeleted(stems=stems, clips=clips, tracks=tracks)

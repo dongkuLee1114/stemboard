@@ -4,9 +4,12 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.deps import get_plan, require_pro_for
 from app.models import Clip, Stem, StretchMode, Track
+from app.plans import Plan
 from app.routers.projects import get_project_or_404
 from app.schemas import (
+    SIDECHAIN_FIELDS,
     ClipBatch,
     ClipBatchResult,
     ClipCreate,
@@ -90,8 +93,11 @@ def update_tracks(project_id: int, changes: list[TrackStateChange], db: Session 
 
 
 @router.patch("/tracks/{track_id}", response_model=TrackOut)
-def update_track(track_id: int, body: TrackUpdate, db: Session = Depends(get_db)):
+def update_track(
+    track_id: int, body: TrackUpdate, db: Session = Depends(get_db), plan: Plan = Depends(get_plan)
+):
     track = get_track_or_404(track_id, db)
+    require_pro_for(SIDECHAIN_FIELDS, body.model_fields_set, plan, "사이드체인")
     apply_update(track, body)
     db.commit()
     db.refresh(track)

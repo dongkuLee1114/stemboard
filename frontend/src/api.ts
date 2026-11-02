@@ -21,6 +21,20 @@ export interface Project {
   bpm: number
   time_sig_num: number
   time_sig_den: number
+  /** 마스터 볼륨 (dB, -60 ~ +6) */
+  master_gain_db: number
+  /** 링 모듈레이션 사이드체인 (Pro): 켜짐 */
+  rm_on: boolean
+  /** Dry/Wet (0 ~ 1) */
+  rm_mix: number
+  /** 모듈레이터 크기 (dB, 0 ~ 24) */
+  rm_drive_db: number
+  /** 모듈레이터 로우패스 (Hz, 20000이면 사실상 끔) */
+  rm_lpf_hz: number
+  /** 정류한 SC 엔벨로프 Attack (ms, 0이면 즉시) */
+  rm_attack_ms: number
+  /** 정류한 SC 엔벨로프 Release (ms, 0이면 즉시) */
+  rm_release_ms: number
   created_at: string
   updated_at: string
 }
@@ -38,6 +52,51 @@ export interface Clip {
   stretch_mode: StretchMode
 }
 
+export type EffectType = 'eq' | 'compressor'
+
+export type EqBandType = 'low_cut' | 'low_shelf' | 'peak' | 'notch' | 'high_shelf' | 'high_cut'
+
+/** 백엔드 EqBand와 같은 모양 */
+export interface EqBand {
+  on: boolean
+  type: EqBandType
+  freq_hz: number
+  /** Peak·Shelf에서만 쓰임 */
+  gain_db: number
+  /** Shelf에서는 안 쓰임 */
+  q: number
+}
+
+/** 8밴드 파라메트릭 EQ (백엔드 EqParams) */
+export interface EqParams {
+  bands: EqBand[]
+}
+
+/** 백엔드 CompressorParams와 같은 모양 */
+export interface CompressorParams {
+  threshold_db: number
+  ratio: number
+  attack_ms: number
+  release_ms: number
+  knee_db: number
+  makeup_db: number
+}
+
+interface EffectBase {
+  id: number
+  track_id: number
+  /** 0부터. 작은 번호부터 차례로 소리가 통과한다 */
+  position: number
+  enabled: boolean
+}
+
+/** 백엔드 EffectOut과 같은 모양. 종류(type)에 따라 설정값(params) 모양이 다르다 */
+export type Effect =
+  | (EffectBase & { type: 'eq'; params: EqParams })
+  | (EffectBase & { type: 'compressor'; params: CompressorParams })
+
+export type EffectParams = EqParams | CompressorParams
+
 export interface Track {
   id: number
   project_id: number
@@ -48,12 +107,42 @@ export interface Track {
   muted: boolean
   /** 잠금: 다른 트랙을 솔로해도 자동으로 꺼지지 않음 */
   locked: boolean
+  /** SC: 이 트랙의 소리를 링 모듈레이터 입력으로 보냄 (Pro) */
+  sidechain: boolean
+  /** RM: 이 트랙이 링 모듈레이션을 받음 (Pro, 기본 켜짐) */
+  ring_mod: boolean
   clips: Clip[]
+  effects: Effect[]
+}
+
+export type LangCode = 'ko' | 'en' | 'ja'
+
+export interface MemoTranslation {
+  lang: LangCode
+  text: string
+}
+
+/** 백엔드 MemoOut과 같은 모양: 타임라인 위치에 남기는 메모 (할 일이면 완료 체크) */
+export interface Memo {
+  id: number
+  project_id: number
+  /** 특정 트랙에 대한 메모면 그 트랙, 아니면 null (프로젝트 전체) */
+  track_id: number | null
+  tick: number
+  author: string
+  text: string
+  todo: boolean
+  done: boolean
+  created_at: string
+  updated_at: string
+  /** 지금 내용 기준으로 이미 해 둔 번역 */
+  translations: MemoTranslation[]
 }
 
 export interface ProjectDetail extends Project {
   stems: Stem[]
   tracks: Track[]
+  memos: Memo[]
 }
 
 export class ApiError extends Error {
@@ -111,10 +200,30 @@ export const createProject = (name: string, bpm = 120) =>
 
 export const getProject = (id: number) => request<ProjectDetail>(`/api/projects/${id}`)
 
-export type ProjectPatch = Partial<Pick<Project, 'name' | 'bpm' | 'time_sig_num' | 'time_sig_den'>>
+export type ProjectPatch = Partial<
+  Pick<
+    Project,
+    | 'name'
+    | 'bpm'
+    | 'time_sig_num'
+    | 'time_sig_den'
+    | 'master_gain_db'
+    | 'rm_on'
+    | 'rm_mix'
+    | 'rm_drive_db'
+    | 'rm_lpf_hz'
+    | 'rm_attack_ms'
+    | 'rm_release_ms'
+  >
+>
 
-export const updateProject = (id: number, patch: ProjectPatch) =>
-  request<Project>(`/api/projects/${id}`, { method: 'PATCH', ...json(patch) })
+/** 링 모듈레이션 설정(rm_*)은 Pro 전용이라 플랜을 같이 보낸다 */
+export const updateProject = (id: number, patch: ProjectPatch, plan: Plan = 'free') =>
+  request<Project>(`/api/projects/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', 'X-Plan': plan },
+    body: JSON.stringify(patch),
+  })
 
 export function uploadStem(projectId: number, file: File, plan: Plan): Promise<Stem> {
   const form = new FormData()
@@ -127,6 +236,19 @@ export function uploadStem(projectId: number, file: File, plan: Plan): Promise<S
 }
 
 export const stemAudioUrl = (id: number) => `/api/stems/${id}/audio`
+
+/** 스템 삭제. 이 스템을 쓰는 클립도 함께 지워진다 */
+export const deleteStem = (stemId: number) => request<void>(`/api/stems/${stemId}`, { method: 'DELETE' })
+
+export interface StemsDeleted {
+  stems: number
+  clips: number
+  tracks: number
+}
+
+/** 프로젝트의 스템 전체 삭제 (클립도 전부). withTracks면 트랙도 지운다 */
+export const deleteAllStems = (projectId: number, withTracks: boolean) =>
+  request<StemsDeleted>(`/api/projects/${projectId}/stems?with_tracks=${withTracks}`, { method: 'DELETE' })
 
 export interface Peaks {
   samplesPerPeak: number
@@ -154,10 +276,17 @@ export async function fetchPeaks(stem: Pick<Stem, 'id' | 'created_at'>): Promise
 export const createTrack = (projectId: number, name?: string) =>
   request<Track>(`/api/projects/${projectId}/tracks`, { method: 'POST', ...json(name ? { name } : {}) })
 
-export type TrackPatch = Partial<Pick<Track, 'name' | 'position' | 'gain_db' | 'pan' | 'muted' | 'locked'>>
+export type TrackPatch = Partial<
+  Pick<Track, 'name' | 'position' | 'gain_db' | 'pan' | 'muted' | 'locked' | 'sidechain' | 'ring_mod'>
+>
 
-export const updateTrack = (trackId: number, patch: TrackPatch) =>
-  request<Track>(`/api/tracks/${trackId}`, { method: 'PATCH', ...json(patch) })
+/** sidechain·ring_mod는 Pro 전용이라 플랜을 같이 보낸다 */
+export const updateTrack = (trackId: number, patch: TrackPatch, plan: Plan = 'free') =>
+  request<Track>(`/api/tracks/${trackId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', 'X-Plan': plan },
+    body: JSON.stringify(patch),
+  })
 
 /** 여러 트랙의 켜짐/꺼짐·잠금을 한 번에 (솔로). 전부 저장되거나 전부 실패한다 */
 export const updateTrackStates = (
@@ -199,3 +328,60 @@ export const clipBatch = (projectId: number, body: ClipBatchInput) =>
 
 export const deleteClip = (clipId: number) =>
   request<void>(`/api/clips/${clipId}`, { method: 'DELETE' })
+
+// ---------- 이펙트 ----------
+
+// 임시: 로그인 구현 전까지 플랜을 헤더로 전달
+const planHeader = (plan: Plan) => ({ 'X-Plan': plan })
+
+const jsonWithPlan = (body: unknown, plan: Plan): RequestInit => ({
+  headers: { 'Content-Type': 'application/json', ...planHeader(plan) },
+  body: JSON.stringify(body),
+})
+
+/** 트랙 맨 아래에 이펙트 추가 (Pro 전용). params를 안 주면 기본값 */
+export const addEffect = (trackId: number, type: EffectType, plan: Plan, params?: Partial<EffectParams>) =>
+  request<Effect>(`/api/tracks/${trackId}/effects`, {
+    method: 'POST',
+    ...jsonWithPlan(params ? { type, params } : { type }, plan),
+  })
+
+/** params는 보낸 키만 바뀐다 (EQ는 bands 8개를 통째로) */
+export type EffectPatch = { enabled?: boolean; params?: Partial<EqParams> | Partial<CompressorParams> }
+
+/** 켜기/끄기·설정값 바꾸기 (Pro 전용). params는 보낸 값만 바뀐다 */
+export const updateEffect = (effectId: number, patch: EffectPatch, plan: Plan) =>
+  request<Effect>(`/api/effects/${effectId}`, { method: 'PATCH', ...jsonWithPlan(patch, plan) })
+
+/** 이펙트 빼기 (Free도 가능) */
+export const deleteEffect = (effectId: number) => request<void>(`/api/effects/${effectId}`, { method: 'DELETE' })
+
+/** 순서 바꾸기 (Free도 가능). 트랙의 이펙트 id 전부를 원하는 순서대로 */
+export const reorderEffects = (trackId: number, ids: number[]) =>
+  request<Effect[]>(`/api/tracks/${trackId}/effects/order`, { method: 'PUT', ...json({ ids }) })
+
+// ---------- 메모 ----------
+
+export type NewMemo = Pick<Memo, 'tick' | 'author' | 'text'> & Partial<Pick<Memo, 'track_id' | 'todo'>>
+
+export const createMemo = (projectId: number, body: NewMemo) =>
+  request<Memo>(`/api/projects/${projectId}/memos`, { method: 'POST', ...json(body) })
+
+export type MemoPatch = Partial<Pick<Memo, 'tick' | 'track_id' | 'text' | 'todo' | 'done'>>
+
+export const updateMemo = (memoId: number, patch: MemoPatch) =>
+  request<Memo>(`/api/memos/${memoId}`, { method: 'PATCH', ...json(patch) })
+
+export const deleteMemo = (memoId: number) => request<void>(`/api/memos/${memoId}`, { method: 'DELETE' })
+
+export interface TranslationResult {
+  memo_id: number
+  lang: LangCode
+  text: string
+  /** true면 저장해 둔 번역 (Gemini를 다시 부르지 않음) */
+  cached: boolean
+}
+
+/** 메모 번역 (서버가 Gemini를 부른다. 키는 서버에만 있음) */
+export const translateMemo = (memoId: number, target: LangCode) =>
+  request<TranslationResult>(`/api/memos/${memoId}/translations`, { method: 'POST', ...json({ target }) })

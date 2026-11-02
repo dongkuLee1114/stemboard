@@ -13,6 +13,9 @@ import {
   fetchPeaks,
   type BatchUpdate,
   type ClipBatchInput,
+  type LangCode,
+  type Memo,
+  type MemoPatch,
   type Peaks,
   type Stem,
   type Track,
@@ -22,6 +25,8 @@ import { trackGain } from '../audio/schedule'
 import { soloTrack, toggleLock, toggleTrack, type StateChange } from '../timeline/trackState'
 import { drawPlaylist, readTheme } from '../timeline/draw'
 import { TrackHeader } from './TrackHeader'
+import { memoAt, type TargetSetting } from '../memos'
+import { StickyLayer, type StickyDraft } from './StickyLayer'
 import { clipEndTick, splitClip } from '../timeline/edit'
 import { applyPreview, type Preview } from '../timeline/preview'
 import {
@@ -67,6 +72,28 @@ interface Props {
   onTrackChange: (track: Track, patch: TrackPatch) => void
   /** 켜기/끄기·솔로·잠금: 여러 트랙이 한 번에 바뀔 수 있다 */
   onTrackStates: (changes: StateChange[]) => void
+  /** 이펙트 패널이 열린 트랙 */
+  fxTrackId: number | null
+  /** Free 플랜이면 false (이펙트가 소리에 적용되지 않음) */
+  effectsAllowed: boolean
+  onToggleEffects: (track: Track) => void
+  ringModActive: boolean
+  onToggleSidechain: (track: Track) => void
+  onToggleRingMod: (track: Track) => void
+
+  // ---- 메모 (눈금자 깃발 + 플레이리스트 위 포스트잇) ----
+  memos: Memo[]
+  /** 펼친 포스트잇 */
+  selectedMemoId: number | null
+  /** 깃발·포스트잇을 눌러 펼침 (null이면 접음) */
+  onMemoSelect: (memoId: number | null) => void
+  /** 빈 곳(눈금자면 프로젝트 메모)을 더블클릭해서 새로 붙인 포스트잇 */
+  onMemoCreate: (memo: { tick: number; track_id: number | null; text: string; todo: boolean }) => void
+  onMemoUpdate: (memo: Memo, patch: MemoPatch) => void
+  onMemoDelete: (memo: Memo) => void
+  onMemoTranslate: (memo: Memo, lang: LangCode) => void
+  memoTarget: TargetSetting
+  translating: Set<number>
 
   // ---- 재생 ----
   playing: boolean
@@ -77,6 +104,9 @@ interface Props {
   /** 눈금자 클릭: 재생 위치 이동 */
   onSeek: (tick: number) => void
 }
+
+const HINT =
+  '빈 곳 더블클릭: 메모 붙이기 · Ctrl+드래그 범위 선택 · Ctrl+C/X/V · Delete 선택 삭제 · 우클릭 하나 삭제 · Shift+드래그 복제 · Alt+휠 세로 줌'
 
 /** 왼쪽 스템 목록에서 끌어올 때 쓰는 데이터 형식 */
 export const STEM_DRAG_TYPE = 'application/x-webdaw-stem'
@@ -128,6 +158,9 @@ export function Playlist(props: Props) {
   const [trackHeight, setTrackHeight] = useState(TRACK_HEIGHT) // 세로 확대/축소
   // 화면에 실제로 보이는 플레이리스트 영역 크기 (스크롤바 제외)
   const [view, setView] = useState({ width: 0, height: 0 })
+  // 메모 포스트잇: 보이기/숨기기, 새로 붙이는 중인 것
+  const [showMemos, setShowMemos] = useState(true)
+  const [draft, setDraft] = useState<StickyDraft | null>(null)
   const [tool, setTool] = useState<Tool>('select')
   const [selected, setSelected] = useState<Set<number>>(() => new Set())
   const [marquee, setMarquee] = useState<Marquee | null>(null)
@@ -300,6 +333,8 @@ export function Playlist(props: Props) {
       dropGuide,
       startTick: props.startTick,
       silentTrackIds,
+      memos: showMemos ? props.memos : [],
+      selectedMemoId: props.selectedMemoId,
     })
   }, [
     displayTracks,
@@ -319,6 +354,9 @@ export function Playlist(props: Props) {
     dropGuide,
     props.startTick,
     silentTrackIds,
+    props.memos,
+    props.selectedMemoId,
+    showMemos,
   ])
 
   // ---------- 재생 위치 선 ----------
@@ -444,11 +482,18 @@ export function Playlist(props: Props) {
     if (e.button !== 0) return // 왼쪽 버튼만 (오른쪽은 삭제)
     const { x, y } = localPoint(e)
 
-    // 눈금자 클릭: 재생 위치 이동 (스냅 적용)
+    // 눈금자 클릭: 메모 깃발이면 그 포스트잇 펼치기, 아니면 재생 위치 이동 (스냅 적용)
     if (y < RULER_HEIGHT) {
-      props.onSeek(snap(xToTick(x, pxPerTick, scrollLeft), snapTicks))
+      const memoId = memoAt(showMemos ? props.memos : [], x, y, pxPerTick, scrollLeft)
+      if (memoId !== null) {
+        props.onMemoSelect(memoId)
+      } else {
+        props.onMemoSelect(null)
+        props.onSeek(snap(xToTick(x, pxPerTick, scrollLeft), snapTicks))
+      }
       return
     }
+    if (props.selectedMemoId !== null) props.onMemoSelect(null) // 플레이리스트를 만지면 펼친 포스트잇은 접는다
 
     const hit = hitAt(x, y)
 
@@ -716,8 +761,20 @@ export function Playlist(props: Props) {
             +
           </button>
         </div>
-        <span className="hint">
-          Ctrl+드래그 범위 선택 · Ctrl+C/X/V · Delete 선택 삭제 · 우클릭 하나 삭제 · Shift+드래그 복제 · Alt+휠 세로 줌
+        <button
+          className={`memo-toggle ${showMemos ? 'active' : ''}`}
+          aria-pressed={showMemos}
+          onClick={() => {
+            setShowMemos((s) => !s)
+            setDraft(null)
+          }}
+          title={showMemos ? '메모 포스트잇 숨기기 (클립 편집할 때)' : '메모 포스트잇 보이기'}
+        >
+          메모 {showMemos ? '숨기기' : '보기'}
+          {!showMemos && props.memos.length > 0 && <span className="memo-count">{props.memos.length}</span>}
+        </button>
+        <span className="hint" title={HINT}>
+          {HINT}
         </span>
       </div>
 
@@ -736,6 +793,12 @@ export function Playlist(props: Props) {
                   onSolo={() => props.onTrackStates(soloTrack(tracks, track.id))}
                   onToggleLock={() => props.onTrackStates(toggleLock(track))}
                   onChange={(patch) => props.onTrackChange(track, patch)}
+                  fxOpen={props.fxTrackId === track.id}
+                  effectsAllowed={props.effectsAllowed}
+                  onToggleEffects={() => props.onToggleEffects(track)}
+                  ringModActive={props.ringModActive}
+                  onToggleSidechain={() => props.onToggleSidechain(track)}
+                  onToggleRingMod={() => props.onToggleRingMod(track)}
                 />
               ))}
             </div>
@@ -773,7 +836,41 @@ export function Playlist(props: Props) {
               if (e.button === 1) e.preventDefault() // 윈도우의 휠 클릭 자동 스크롤 아이콘 막기
             }}
             onContextMenu={onContextMenu}
+            onDoubleClick={(e) => {
+              // 빈 곳 더블클릭: 그 자리에 포스트잇 붙이기 (눈금자면 프로젝트 전체 메모, 트랙 줄이면 그 트랙)
+              const { x, y } = localPoint(e)
+              if (memoAt(props.memos, x, y, pxPerTick, scrollLeft) !== null || hitAt(x, y)) return
+              const index = trackIndexAtY(y, trackHeight)
+              setShowMemos(true)
+              setDraft({
+                tick: snap(xToTick(x, pxPerTick, scrollLeft), snapTicks),
+                track_id: y < RULER_HEIGHT ? null : (tracks[index]?.id ?? null),
+              })
+            }}
           />
+          {showMemos && view.height > RULER_HEIGHT && (
+            <StickyLayer
+              memos={props.memos}
+              tracks={tracks}
+              tempo={tempo}
+              view={{ pxPerTick, scrollLeft, scrollTop, trackHeight, width: view.width, height: view.height - RULER_HEIGHT }}
+              snapTicks={snapTicks}
+              selectedId={props.selectedMemoId}
+              draft={draft}
+              target={props.memoTarget}
+              translating={props.translating}
+              onDraftDone={(memo) => {
+                if (memo && draft) props.onMemoCreate({ ...draft, ...memo })
+                setDraft(null)
+              }}
+              onMove={(memo, to) => props.onMemoUpdate(memo, to)}
+              onUpdate={props.onMemoUpdate}
+              onDelete={props.onMemoDelete}
+              onTranslate={props.onMemoTranslate}
+              onSelect={props.onMemoSelect}
+              onSeek={props.onSeek}
+            />
+          )}
           <div
             ref={playheadRef}
             className={`playhead ${playing ? 'playing' : ''}`}

@@ -45,6 +45,17 @@ class ProjectUpdate(BaseModel):
     bpm: float | None = Field(default=None, gt=0, le=999)
     time_sig_num: int | None = Field(default=None, ge=1, le=32)
     time_sig_den: TimeSigDen | None = None
+    master_gain_db: float | None = Field(default=None, ge=-60, le=6)
+    # 아래는 링 모듈레이션 설정 (Pro 전용)
+    rm_on: bool | None = None
+    rm_mix: float | None = Field(default=None, ge=0, le=1)
+    rm_drive_db: float | None = Field(default=None, ge=0, le=24)
+    rm_lpf_hz: float | None = Field(default=None, ge=20, le=20000)
+    rm_attack_ms: float | None = Field(default=None, ge=0, le=100)
+    rm_release_ms: float | None = Field(default=None, ge=0, le=1000)
+
+
+RING_MOD_FIELDS = {"rm_on", "rm_mix", "rm_drive_db", "rm_lpf_hz", "rm_attack_ms", "rm_release_ms"}
 
 
 class ProjectOut(BaseModel):
@@ -55,6 +66,13 @@ class ProjectOut(BaseModel):
     bpm: float
     time_sig_num: int
     time_sig_den: int
+    master_gain_db: float
+    rm_on: bool
+    rm_mix: float
+    rm_drive_db: float
+    rm_lpf_hz: float
+    rm_attack_ms: float
+    rm_release_ms: float
     created_at: datetime
     updated_at: datetime
 
@@ -115,6 +133,104 @@ class ClipBatchResult(BaseModel):
     deleted: list[int]
 
 
+class StemsDeleted(BaseModel):
+    """전체 삭제 결과: 지운 개수"""
+
+    stems: int
+    clips: int
+    tracks: int
+
+
+# ---------- 이펙트 ----------
+
+EffectTypeName = Literal["eq", "compressor"]
+
+
+EQ_BAND_COUNT = 8
+
+EqBandType = Literal["low_cut", "low_shelf", "peak", "notch", "high_shelf", "high_cut"]
+
+
+class EqBand(BaseModel):
+    """파라메트릭 EQ의 밴드 하나"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    on: bool = True
+    type: EqBandType = "peak"
+    freq_hz: float = Field(default=1000, ge=20, le=20000)
+    gain_db: float = Field(default=0, ge=-18, le=18)  # Peak·Shelf에서만 쓰임
+    q: float = Field(default=1, ge=0.1, le=18)  # Shelf에서는 안 쓰임
+
+
+def default_eq_bands() -> list[EqBand]:
+    """처음 넣었을 때의 8밴드. 게인이 0이라 켜져 있어도 소리는 그대로이고, 컷 밴드는 꺼져 있다."""
+    layout = [
+        ("low_cut", 30, False, 0.71),
+        ("low_shelf", 80, True, 0.71),
+        ("peak", 200, True, 1),
+        ("peak", 500, True, 1),
+        ("peak", 1500, True, 1),
+        ("peak", 4000, True, 1),
+        ("high_shelf", 10000, True, 0.71),
+        ("high_cut", 18000, False, 0.71),
+    ]
+    return [EqBand(on=on, type=t, freq_hz=f, q=q) for t, f, on, q in layout]
+
+
+class EqParams(BaseModel):
+    """8밴드 파라메트릭 EQ. 밴드는 항상 8개 (바꿀 때도 8개 전부 보낸다)"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bands: list[EqBand] = Field(
+        default_factory=default_eq_bands, min_length=EQ_BAND_COUNT, max_length=EQ_BAND_COUNT
+    )
+
+
+class CompressorParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    threshold_db: float = Field(default=-24, ge=-60, le=0)
+    ratio: float = Field(default=4, ge=1, le=20)
+    attack_ms: float = Field(default=3, ge=0, le=1000)
+    release_ms: float = Field(default=250, ge=10, le=1000)
+    knee_db: float = Field(default=6, ge=0, le=40)
+    makeup_db: float = Field(default=0, ge=0, le=24)
+
+
+EFFECT_PARAMS: dict[str, type[BaseModel]] = {"eq": EqParams, "compressor": CompressorParams}
+
+
+class EffectOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    track_id: int
+    position: int
+    type: EffectTypeName
+    enabled: bool
+    params: dict
+
+
+class EffectCreate(BaseModel):
+    type: EffectTypeName
+    # 안 보내면 기본값. 보낸 값만 기본값 위에 덮어쓴다
+    params: dict = Field(default_factory=dict)
+
+
+class EffectUpdate(BaseModel):
+    enabled: bool | None = None
+    # 보낸 값만 바꾼다 (나머지는 그대로)
+    params: dict | None = None
+
+
+class EffectOrder(BaseModel):
+    """트랙의 이펙트 id를 원하는 순서대로 전부"""
+
+    ids: list[int]
+
+
 # ---------- 트랙 ----------
 
 
@@ -129,7 +245,10 @@ class TrackOut(BaseModel):
     pan: float
     muted: bool
     locked: bool
+    sidechain: bool
+    ring_mod: bool
     clips: list[ClipOut]
+    effects: list[EffectOut]
 
 
 class TrackCreate(BaseModel):
@@ -144,6 +263,12 @@ class TrackUpdate(BaseModel):
     pan: float | None = Field(default=None, ge=-1, le=1)
     muted: bool | None = None
     locked: bool | None = None
+    # 링 모듈레이션 사이드체인 (Pro 전용)
+    sidechain: bool | None = None
+    ring_mod: bool | None = None
+
+
+SIDECHAIN_FIELDS = {"sidechain", "ring_mod"}
 
 
 class TrackStateChange(BaseModel):
@@ -154,8 +279,68 @@ class TrackStateChange(BaseModel):
     locked: bool | None = None
 
 
+# ---------- 메모 ----------
+
+LangCode = Literal["ko", "en", "ja"]
+
+
+class MemoTranslationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    lang: LangCode
+    text: str
+
+
+class MemoOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    project_id: int
+    track_id: int | None
+    tick: int
+    author: str
+    text: str
+    todo: bool
+    done: bool
+    created_at: datetime
+    updated_at: datetime
+    # 지금 내용 기준으로 이미 해 둔 번역 (다시 열어도 바로 보이게)
+    translations: list[MemoTranslationOut] = Field(validation_alias="current_translations")
+
+
+class MemoCreate(BaseModel):
+    tick: int = Field(ge=0)
+    track_id: int | None = None
+    author: str = Field(min_length=1, max_length=40)
+    text: str = Field(min_length=1, max_length=2000)
+    todo: bool = False
+
+
+class MemoUpdate(BaseModel):
+    """보낸 값만 바꾼다. track_id는 null을 보내면 '프로젝트 전체 메모'로"""
+
+    tick: int | None = Field(default=None, ge=0)
+    track_id: int | None = None
+    text: str | None = Field(default=None, min_length=1, max_length=2000)
+    todo: bool | None = None
+    done: bool | None = None
+
+
+class TranslateRequest(BaseModel):
+    target: LangCode
+
+
+class TranslationResult(BaseModel):
+    memo_id: int
+    lang: LangCode
+    text: str
+    # True면 저장해 둔 번역을 그대로 돌려준 것 (Gemini를 부르지 않음)
+    cached: bool
+
+
 class ProjectDetail(ProjectOut):
-    """프로젝트를 열 때 한 번에 받는 전체 정보 (스템, 트랙, 클립)."""
+    """프로젝트를 열 때 한 번에 받는 전체 정보 (스템, 트랙, 클립, 메모)."""
 
     stems: list[StemOut]
     tracks: list[TrackOut]
+    memos: list[MemoOut]

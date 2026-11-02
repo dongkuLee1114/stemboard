@@ -1,12 +1,33 @@
+import hashlib
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, Float, ForeignKey, String, false, func
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    String,
+    UniqueConstraint,
+    false,
+    func,
+    true,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
 
 PPQ = 960  # 1박(4분음표) = 960틱. 클립의 타임라인 위치 단위
+
+
+MAX_EFFECTS_PER_TRACK = 10  # FL Studio 믹서 슬롯 수와 같게
+
+
+class EffectType(StrEnum):
+    EQ = "eq"
+    COMPRESSOR = "compressor"
 
 
 class StretchMode(StrEnum):
@@ -29,6 +50,19 @@ class Project(Base):
     time_sig_num: Mapped[int] = mapped_column(default=4)
     time_sig_den: Mapped[int] = mapped_column(default=4)
 
+    # 마스터 볼륨 (모든 트랙이 합쳐진 뒤)
+    master_gain_db: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+
+    # 링 모듈레이션 사이드체인 (프로젝트 전체 설정, Pro 전용)
+    # SC 트랙들의 소리(모듈레이터)를 RM 트랙들의 소리에 곱한다
+    rm_on: Mapped[bool] = mapped_column(default=True, server_default=true())
+    rm_mix: Mapped[float] = mapped_column(Float, default=1.0, server_default="1")  # 0 ~ 1 (Dry/Wet)
+    rm_drive_db: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")  # 모듈레이터 크기
+    rm_lpf_hz: Mapped[float] = mapped_column(Float, default=20000.0, server_default="20000")  # 모듈레이터를 부드럽게
+    # 정류한 SC에 거는 엔벨로프 (0이면 즉시 = 순수 RMSC)
+    rm_attack_ms: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    rm_release_ms: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -42,6 +76,9 @@ class Project(Base):
     )
     tracks: Mapped[list["Track"]] = relationship(
         back_populates="project", passive_deletes=True, order_by="(Track.position, Track.id)"
+    )
+    memos: Mapped[list["Memo"]] = relationship(
+        back_populates="project", passive_deletes=True, order_by="(Memo.tick, Memo.id)"
     )
 
 
@@ -103,10 +140,18 @@ class Track(Base):
     muted: Mapped[bool] = mapped_column(default=False)
     # 잠금: 다른 트랙을 솔로해도 이 트랙은 자동으로 꺼지지 않는다 (FL Studio 방식)
     locked: Mapped[bool] = mapped_column(default=False, server_default=false())
+    # SC: 이 트랙의 소리를 링 모듈레이터 입력으로 보낸다 (볼륨·뮤트와 상관없이, 페이더 앞에서)
+    sidechain: Mapped[bool] = mapped_column(default=False, server_default=false())
+    # RM: 이 트랙이 링 모듈레이션을 받는다 (기본은 모든 트랙이 받음)
+    ring_mod: Mapped[bool] = mapped_column(default=True, server_default=true())
 
     project: Mapped[Project] = relationship(back_populates="tracks")
     clips: Mapped[list["Clip"]] = relationship(
         back_populates="track", passive_deletes=True, order_by="(Clip.start_tick, Clip.id)"
+    )
+    # 위에서 아래 순서로 소리가 통과한다
+    effects: Mapped[list["Effect"]] = relationship(
+        back_populates="track", passive_deletes=True, order_by="(Effect.position, Effect.id)"
     )
 
 
@@ -138,3 +183,77 @@ class Clip(Base):
 
     track: Mapped[Track] = relationship(back_populates="clips")
     stem: Mapped[Stem] = relationship()
+
+
+class Effect(Base):
+    """트랙에 꽂는 이펙트 하나 (EQ, 컴프레서 …). 설정값은 종류마다 달라서 JSON으로 저장한다."""
+
+    __tablename__ = "effects"
+    __table_args__ = (
+        CheckConstraint("type IN ('eq', 'compressor')", name="ck_effects_type"),
+        CheckConstraint("position >= 0", name="ck_effects_position"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(default=0)
+    type: Mapped[str] = mapped_column(String(32))
+    enabled: Mapped[bool] = mapped_column(default=True)
+    params: Mapped[dict] = mapped_column(JSON, default=dict)
+
+    track: Mapped[Track] = relationship(back_populates="effects")
+
+
+class Memo(Base):
+    """타임라인 위치에 남기는 메모 (할 일로 표시하면 완료 체크 가능). 공동작업자에게 남기는 쪽지."""
+
+    __tablename__ = "memos"
+    __table_args__ = (CheckConstraint("tick >= 0", name="ck_memos_tick"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    # 특정 트랙에 대한 메모면 그 트랙 (트랙을 지우면 프로젝트 전체 메모로 남는다)
+    track_id: Mapped[int | None] = mapped_column(ForeignKey("tracks.id", ondelete="SET NULL"))
+    tick: Mapped[int] = mapped_column(BigInteger)
+    author: Mapped[str] = mapped_column(String(40))
+    text: Mapped[str] = mapped_column(String(2000))
+    todo: Mapped[bool] = mapped_column(default=False)
+    done: Mapped[bool] = mapped_column(default=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    project: Mapped[Project] = relationship(back_populates="memos")
+    translations: Mapped[list["MemoTranslation"]] = relationship(
+        back_populates="memo", passive_deletes=True, order_by="MemoTranslation.lang"
+    )
+
+    @property
+    def current_translations(self) -> list["MemoTranslation"]:
+        """지금 내용과 같은 원문으로 만든 번역만 (내용을 고치면 예전 번역은 숨긴다)"""
+        digest = text_digest(self.text)
+        return [t for t in self.translations if t.source_digest == digest]
+
+
+def text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class MemoTranslation(Base):
+    """메모 번역 결과. 같은 메모·같은 언어·같은 원문이면 다시 번역하지 않고 이걸 쓴다 (무료 한도 절약)."""
+
+    __tablename__ = "memo_translations"
+    __table_args__ = (UniqueConstraint("memo_id", "lang", name="uq_memo_translations_memo_lang"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    memo_id: Mapped[int] = mapped_column(ForeignKey("memos.id", ondelete="CASCADE"), index=True)
+    lang: Mapped[str] = mapped_column(String(8))
+    source_digest: Mapped[str] = mapped_column(String(64))
+    text: Mapped[str] = mapped_column(String(4000))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    memo: Mapped[Memo] = relationship(back_populates="translations")

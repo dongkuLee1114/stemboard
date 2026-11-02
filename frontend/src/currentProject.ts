@@ -39,7 +39,7 @@ export function loadCurrentProject(): Promise<ProjectDetail> {
     }
     const created = await createProject('My Project')
     saveProjectId(created.id)
-    return { ...created, stems: [], tracks: [] }
+    return { ...created, stems: [], tracks: [], memos: [] }
   })().catch((err) => {
     pending = null // 실패하면 다음 호출 때 다시 시도
     throw err

@@ -1,4 +1,5 @@
 import type { Track, TrackPatch } from '../api'
+import { LockIcon } from './icons'
 
 interface Props {
   track: Track
@@ -11,24 +12,43 @@ interface Props {
   onToggleLock: () => void
   /** 팬·볼륨 */
   onChange: (patch: TrackPatch) => void
+  /** 이 트랙의 이펙트 패널이 열려 있음 */
+  fxOpen: boolean
+  /** Free 플랜이라 이펙트가 소리에 적용되지 않음 */
+  effectsAllowed: boolean
+  /** FX 버튼: 이펙트 패널 열기/닫기 */
+  onToggleEffects: () => void
+  /** 링 모듈레이션이 지금 소리를 바꾸는 중 (SC 트랙이 있고 켜져 있음) */
+  ringModActive: boolean
+  /** SC 버튼: 이 트랙을 링 모듈레이터 입력으로 */
+  onToggleSidechain: () => void
+  /** RM 버튼: 이 트랙이 링 모듈레이션을 받을지 */
+  onToggleRingMod: () => void
 }
 
 const formatDb = (db: number) => (db <= -60 ? '-∞ dB' : `${db > 0 ? '+' : ''}${db.toFixed(1)} dB`)
 const formatPan = (pan: number) =>
   Math.abs(pan) < 0.005 ? 'C' : `${pan < 0 ? 'L' : 'R'}${Math.round(Math.abs(pan) * 100)}`
 
-function LockIcon() {
-  return (
-    <svg className="lock-icon" viewBox="0 0 12 12" aria-hidden="true">
-      <path d="M3.5 5V3.75a2.5 2.5 0 0 1 5 0V5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-      <rect x="2" y="5" width="8" height="6" rx="1.2" fill="currentColor" />
-    </svg>
-  )
-}
-
 /** 트랙 이름 + 켜짐 표시등 + 팬 + 볼륨. 슬라이더는 더블클릭하면 기본값으로 */
-export function TrackHeader({ track, height, onToggle, onSolo, onToggleLock, onChange }: Props) {
+export function TrackHeader({
+  track,
+  height,
+  onToggle,
+  onSolo,
+  onToggleLock,
+  onChange,
+  fxOpen,
+  effectsAllowed,
+  onToggleEffects,
+  ringModActive,
+  onToggleSidechain,
+  onToggleRingMod,
+}: Props) {
+  const proLock = effectsAllowed ? '' : ' (Pro 플랜 전용)'
   const on = !track.muted
+  const fxCount = track.effects.length
+  const fxActive = effectsAllowed && track.effects.some((e) => e.enabled)
   return (
     <div
       className={[
@@ -36,6 +56,7 @@ export function TrackHeader({ track, height, onToggle, onSolo, onToggleLock, onC
         on ? '' : 'silent',
         height < 58 ? 'compact' : '', // 볼륨 줄 숨김
         height < 40 ? 'tiny' : '', // 이름만
+        fxOpen ? 'fx-open' : '',
       ].join(' ')}
       style={{ height }}
     >
@@ -60,6 +81,46 @@ export function TrackHeader({ track, height, onToggle, onSolo, onToggleLock, onC
         <span className="track-name" title={track.name}>
           {track.name}
         </span>
+        <button
+          className={`track-sc ${track.sidechain ? 'on' : ''}`}
+          aria-pressed={track.sidechain}
+          aria-label={`${track.name} SC`}
+          disabled={!effectsAllowed}
+          title={`SC: 이 트랙 소리로 다른 트랙을 링 모듈레이션${proLock}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onToggleSidechain}
+        >
+          SC
+        </button>
+        <button
+          className={`track-rm ${track.ring_mod ? 'on' : ''} ${ringModActive ? '' : 'idle'}`}
+          aria-pressed={track.ring_mod}
+          aria-label={`${track.name} RM`}
+          disabled={!effectsAllowed}
+          title={`RM: 링 모듈레이션 받기${ringModActive ? '' : ' (지금은 SC 트랙이 없거나 꺼져 있어서 영향 없음)'}${proLock}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onToggleRingMod}
+        >
+          RM
+        </button>
+        <button
+          className={['track-fx', fxOpen ? 'open' : '', fxActive ? 'active' : '', fxCount && !effectsAllowed ? 'bypassed' : '']
+            .filter(Boolean)
+            .join(' ')}
+          aria-pressed={fxOpen}
+          aria-label={`${track.name} 이펙트${fxCount ? ` ${fxCount}개` : ''}`}
+          title={
+            fxCount && !effectsAllowed
+              ? `이펙트 ${fxCount}개 (Free 플랜이라 적용 안 됨)`
+              : fxCount
+                ? `이펙트 ${fxCount}개`
+                : '이펙트'
+          }
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onToggleEffects}
+        >
+          FX{fxCount > 0 && <sup>{fxCount}</sup>}
+        </button>
       </div>
       <div className="track-controls">
         <input
