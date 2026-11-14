@@ -16,7 +16,7 @@ from app.peaks import SAMPLES_PER_PEAK, compute_peaks, peaks_key
 from app.plans import Plan, PlanLimitError, check_upload
 from app.routers.projects import get_project_or_404
 from app.schemas import StemOut, StemsDeleted, StemUpdate
-from app.storage import Storage, sha256_of, stem_key
+from app.storage import Storage, open_seekable, sha256_of, stem_key
 
 router = APIRouter(tags=["stems"])
 log = logging.getLogger(__name__)
@@ -188,7 +188,7 @@ def read_stem_peaks(
 
     # 피크 기능 이전에 올라온 스템은 처음 요청할 때 만들어 저장한다
     if not storage.exists(key):
-        with storage.open(audio_key) as f:
+        with open_seekable(storage, audio_key) as f:
             storage.save(key, io.BytesIO(compute_peaks(f)))
 
     with storage.open(key) as f:
@@ -203,7 +203,7 @@ def remove_unused_files(digests: set[str], db: Session, storage: Storage) -> Non
     """지운 스템의 오디오·피크 파일을, 더 이상 그 내용을 쓰는 스템이 없을 때만 지운다.
 
     같은 파일을 여러 번(다른 프로젝트 포함) 올리면 파일 하나를 같이 쓰기 때문에 바로 지우면 안 된다.
-    DB 커밋이 끝난 뒤에 부른다. 파일을 못 지워도(윈도우에서 재생 중인 파일 등) 삭제는 성공으로 치고
+    DB 커밋이 끝난 뒤에 부른다. 파일을 못 지워도(윈도우에서 재생 중인 파일, 저장소 연결 오류 등) 삭제는 성공으로 치고
     파일만 남겨 둔다 — 쓰는 스템이 없는 파일은 소리에 영향이 없다.
     """
     still_used = set(db.scalars(select(Stem.sha256).where(Stem.sha256.in_(digests))))
@@ -211,7 +211,7 @@ def remove_unused_files(digests: set[str], db: Session, storage: Storage) -> Non
         for key in (stem_key(digest), peaks_key(digest)):
             try:
                 storage.delete(key)
-            except OSError as e:
+            except Exception as e:  # 윈도우 파일 잠금(OSError), R2 네트워크 오류 등
                 log.warning("스템 파일을 지우지 못했습니다 (%s): %s", key, e)
 
 

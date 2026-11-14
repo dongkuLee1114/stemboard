@@ -71,6 +71,26 @@ def test_errors(response, status, words):
     assert words in e.value.message
 
 
+def test_slow_model_says_so():
+    """연결은 됐는데 답이 늦으면 '연결 실패'가 아니라 '느리다 → 모델 바꾸기'로 안내"""
+
+    def slow(request):
+        raise httpx.ReadTimeout("too slow", request=request)
+
+    t, _ = translator_with(slow)
+    with pytest.raises(TranslationError) as e:
+        t.translate("x", "en")
+    assert e.value.status == 504
+    assert "GEMINI_MODEL" in e.value.message and "gemini-test-model" in e.value.message
+
+
+def test_default_model_is_fast_lite():
+    from app.config import Settings
+
+    # .env 값과 상관없이 '기본값'만 확인 (사용자가 .env로 다른 모델을 골랐어도 통과)
+    assert Settings.model_fields["gemini_model"].default == "gemini-flash-lite-latest"
+
+
 def test_network_error():
     def boom(request):
         raise httpx.ConnectError("no internet", request=request)

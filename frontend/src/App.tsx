@@ -631,7 +631,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   return (
     <div className="daw">
       <header className="topbar">
-        <h1>web-daw</h1>
+        <h1>Stemboard</h1>
         <span className="project-name">{project.name}</span>
         {/* key: 서버 값이 바뀌면(되돌리기 등) 입력칸도 새 값으로 다시 시작 */}
         <Transport

@@ -1,0 +1,4 @@
+# 개발·테스트용 (서버 패키지 + 테스트 도구)
+-r requirements.txt
+pytest==9.2.0
+moto[s3]==5.2.5

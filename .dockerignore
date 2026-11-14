@@ -1,0 +1,15 @@
+# 배포 이미지에 넣지 않을 것 (용량·비밀값)
+**/.env
+**/.env.*
+!**/.env.example
+.git
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/.venv
+**/venv
+backend/storage
+backend/tests
+frontend/node_modules
+frontend/dist
+**/*.wav

@@ -185,10 +185,40 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       throw new ApiError(0, '서버에 연결하지 못해 저장되지 않았습니다. 잠시 후 다시 시도해주세요')
     }
   }
-  if (!res.ok) throw new ApiError(res.status, await errorMessage(res))
+  if (!res.ok) {
+    if (res.status === 401) await checkInviteRequired(res.clone())
+    throw new ApiError(res.status, await errorMessage(res))
+  }
   if (res.status === 204) return undefined as T
   return res.json()
 }
+
+// ---------- 초대 코드 (배포 서버 접근 제한) ----------
+
+/** 서버가 "초대 코드가 필요하다"고 답하면 inviteEvents에 이 이벤트를 보낸다 → 코드 입력 화면이 뜬다 */
+export const INVITE_REQUIRED_EVENT = 'invite-required'
+export const inviteEvents = new EventTarget()
+
+async function checkInviteRequired(res: Response) {
+  try {
+    const body = await res.json()
+    if (body.code === 'invite_required') inviteEvents.dispatchEvent(new Event(INVITE_REQUIRED_EVENT))
+  } catch {
+    // JSON이 아니면 초대 코드와 무관한 401
+  }
+}
+
+export interface InviteStatus {
+  /** 이 서버가 초대 코드를 요구하는지 */
+  required: boolean
+  /** 이 브라우저가 이미 코드를 입력했는지 */
+  ok: boolean
+}
+
+export const getInviteStatus = () => request<InviteStatus>('/api/invite')
+
+/** 맞으면 서버가 쿠키를 준다 (이후 요청은 자동으로 통과) */
+export const enterInvite = (code: string) => request<void>('/api/invite', { method: 'POST', ...json({ code }) })
 
 const json = (body: unknown): RequestInit => ({
   headers: { 'Content-Type': 'application/json' },
@@ -382,6 +412,31 @@ export interface TranslationResult {
   cached: boolean
 }
 
-/** 메모 번역 (서버가 Gemini를 부른다. 키는 서버에만 있음) */
-export const translateMemo = (memoId: number, target: LangCode) =>
-  request<TranslationResult>(`/api/memos/${memoId}/translations`, { method: 'POST', ...json({ target }) })
+/** 번역을 기다리는 최대 시간. 서버는 Gemini를 20초까지 기다리니 그보다 조금 길게 */
+export const TRANSLATE_TIMEOUT_MS = 30_000
+
+/**
+ * 메모 번역 (서버가 Gemini를 부른다. 키는 서버에만 있음).
+ * 응답이 끝내 안 오면 '번역 중…'에 멈춰 있지 않도록 시간 제한을 둔다.
+ */
+export async function translateMemo(memoId: number, target: LangCode, timeoutMs = TRANSLATE_TIMEOUT_MS) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await request<TranslationResult>(`/api/memos/${memoId}/translations`, {
+      method: 'POST',
+      ...json({ target }),
+      signal: controller.signal,
+    })
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new ApiError(
+        0,
+        `번역 응답이 없어요 (${timeoutMs / 1000}초). 백엔드 터미널에 오류가 있는지 확인하고 다시 시도해주세요`,
+      )
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}

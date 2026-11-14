@@ -8,6 +8,9 @@ LANGUAGE_NAMES = {"ko": "Korean", "en": "English", "ja": "Japanese"}
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
+# Gemini 응답을 기다리는 최대 시간 (초). 화면(프론트)은 이보다 조금 더 기다린다
+TIMEOUT_SECONDS = 20
+
 
 class TranslationError(Exception):
     """번역 실패. status는 우리 API가 돌려줄 HTTP 상태, message는 사용자에게 보여줄 문장"""
@@ -43,7 +46,7 @@ class GeminiTranslator:
         self.api_key = api_key
         self.model = model
         # 테스트에서는 가짜 응답을 주는 client를 넣는다 (실제 인터넷에 안 나감)
-        self.client = client or httpx.Client(timeout=20)
+        self.client = client or httpx.Client(timeout=TIMEOUT_SECONDS)
 
     def translate(self, text: str, target: str) -> str:
         body = {
@@ -57,6 +60,13 @@ class GeminiTranslator:
                 json=body,
                 headers={"x-goog-api-key": self.api_key},
             )
+        except httpx.ReadTimeout as e:
+            # 연결은 됐는데 답이 늦음 → 대개 '생각'을 오래 하는 모델
+            raise TranslationError(
+                504,
+                f"Gemini 응답이 너무 늦어요 ({TIMEOUT_SECONDS}초 넘음). "
+                f"backend/.env의 GEMINI_MODEL을 gemini-flash-lite-latest처럼 빠른 모델로 바꿔보세요 (지금: {self.model})",
+            ) from e
         except httpx.HTTPError as e:
             raise TranslationError(502, "번역 서버(Gemini)에 연결하지 못했습니다. 인터넷 연결을 확인해주세요") from e
 

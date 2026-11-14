@@ -1,12 +1,30 @@
+from functools import lru_cache
+
 from fastapi import Header, HTTPException, status
 
 from app.config import settings
 from app.plans import Plan
-from app.storage import LocalStorage, Storage
+from app.storage import LocalStorage, R2Storage, Storage
 from app.translate import GeminiTranslator, Translator
 
 
+@lru_cache(maxsize=1)
+def _r2_storage() -> R2Storage:
+    # 연결 준비(클라이언트 생성)는 한 번만 하고 계속 재사용한다
+    assert settings.r2_account_id and settings.r2_access_key_id and settings.r2_secret_access_key and settings.r2_bucket
+    return R2Storage.connect(
+        settings.r2_account_id,
+        settings.r2_access_key_id,
+        settings.r2_secret_access_key,
+        settings.r2_bucket,
+        settings.r2_endpoint_url,
+    )
+
+
 def get_storage() -> Storage:
+    """STORAGE_BACKEND=r2 이면 Cloudflare R2, 아니면 storage 폴더"""
+    if settings.storage_backend == "r2":
+        return _r2_storage()
     return LocalStorage(settings.storage_dir)
 
 
