@@ -283,6 +283,22 @@ export class AudioEngine {
     return 0
   }
 
+  /**
+   * EQ 전·후 스펙트럼 (dB, bin마다). pre·post 배열을 채우고 샘플레이트를 돌려준다.
+   * 그 EQ가 지금 소리에 걸려 있지 않으면(Free 플랜·꺼짐·아직 재생 전) null
+   */
+  spectrum(effectId: number, pre: Float32Array<ArrayBuffer>, post: Float32Array<ArrayBuffer>): number | null {
+    if (!this.ctx) return null
+    for (const nodes of this.trackNodes.values()) {
+      const a = nodes.units.get(effectId)?.analysers
+      if (!a) continue
+      a.pre.getFloatFrequencyData(pre)
+      a.post.getFloatFrequencyData(post)
+      return this.ctx.sampleRate
+    }
+    return null
+  }
+
   // ---------- 내부 ----------
 
   /** 클립에 쓰인 스템을 전부 받아서 디코딩 */

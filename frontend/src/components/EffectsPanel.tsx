@@ -17,7 +17,7 @@ import {
   usesGain,
   usesQ,
 } from '../audio/effectSpecs'
-import { EqGraph } from './EqGraph'
+import { EqGraph, type SpectrumSource } from './EqGraph'
 import { LockIcon } from './icons'
 import { Knob } from './Knob'
 
@@ -31,6 +31,8 @@ interface Props {
   bpm: number
   /** 컴프레서가 지금 줄이고 있는 양 (dB) */
   getReduction: (effectId: number) => number
+  /** EQ 전·후 스펙트럼 (그래프 뒤에 실시간으로) */
+  getSpectrum: (effectId: number, pre: Float32Array<ArrayBuffer>, post: Float32Array<ArrayBuffer>) => number | null
   onAdd: (type: EffectType) => void
   onChange: (effect: Effect, patch: EffectPatch) => void
   onDelete: (effect: Effect) => void
@@ -43,7 +45,7 @@ interface Props {
  * 아래쪽 이펙트 패널: 선택한 트랙의 이펙트 체인. 왼쪽에서 오른쪽 순서로 소리가 통과한다.
  * Free 플랜에서는 추가·조절을 막고 소리에도 적용하지 않는다 (빼기·순서 바꾸기는 가능).
  */
-export function EffectsPanel({ track, plan, bpm, getReduction, onAdd, onChange, onDelete, onMove, onClose }: Props) {
+export function EffectsPanel({ track, plan, bpm, getReduction, getSpectrum, onAdd, onChange, onDelete, onMove, onClose }: Props) {
   const locked = plan !== 'pro'
   const effects = [...track.effects].sort((a, b) => a.position - b.position || a.id - b.id)
   const full = effects.length >= MAX_EFFECTS
@@ -106,6 +108,7 @@ export function EffectsPanel({ track, plan, bpm, getReduction, onAdd, onChange, 
               locked={locked}
               bpm={bpm}
               getReduction={getReduction}
+              getSpectrum={getSpectrum}
               onChange={(patch) => onChange(effect, patch)}
               onDelete={() => onDelete(effect)}
               onMove={(delta) => onMove(effect, delta)}
@@ -124,12 +127,13 @@ interface CardProps {
   locked: boolean
   bpm: number
   getReduction: (effectId: number) => number
+  getSpectrum: Props['getSpectrum']
   onChange: (patch: EffectPatch) => void
   onDelete: () => void
   onMove: (delta: -1 | 1) => void
 }
 
-function EffectCard({ effect, index, count, locked, bpm, getReduction, onChange, onDelete, onMove }: CardProps) {
+function EffectCard({ effect, index, count, locked, bpm, getReduction, getSpectrum, onChange, onDelete, onMove }: CardProps) {
   const name = EFFECT_NAMES[effect.type].name
   const on = effect.enabled
 
@@ -162,7 +166,13 @@ function EffectCard({ effect, index, count, locked, bpm, getReduction, onChange,
 
       <div className="fx-card-body">
         {effect.type === 'eq' ? (
-          <EqEditor params={effect.params} locked={locked} dim={locked || !on} onChange={onChange} />
+          <EqEditor
+            params={effect.params}
+            locked={locked}
+            dim={locked || !on}
+            spectrum={(pre, post) => getSpectrum(effect.id, pre, post)}
+            onChange={onChange}
+          />
         ) : effect.type === 'delay' ? (
           <DelayEditor params={effect.params} locked={locked} bpm={bpm} onChange={onChange} />
         ) : effect.type === 'reverb' ? (
@@ -196,12 +206,36 @@ interface EqEditorProps {
   params: EqParams
   locked: boolean
   dim: boolean
+  spectrum: SpectrumSource
   onChange: (patch: EffectPatch) => void
 }
 
-/** 8밴드 파라메트릭 EQ: 왼쪽 그래프 + 오른쪽 고른 밴드의 세부 조절 */
-function EqEditor({ params, locked, dim, onChange }: EqEditorProps) {
+const ANALYZER_KEY = 'stemboard:eqAnalyzer'
+
+/** 스펙트럼 표시 켜기/끄기 (이 브라우저에 기억) */
+function useAnalyzerSetting(): [boolean, (on: boolean) => void] {
+  const [on, setOn] = useState(() => {
+    try {
+      return localStorage.getItem(ANALYZER_KEY) !== 'off'
+    } catch {
+      return true
+    }
+  })
+  const change = (next: boolean) => {
+    setOn(next)
+    try {
+      localStorage.setItem(ANALYZER_KEY, next ? 'on' : 'off')
+    } catch {
+      // 저장이 막힌 환경: 이번에만
+    }
+  }
+  return [on, change]
+}
+
+/** 8밴드 파라메트릭 EQ: 왼쪽 그래프(뒤에 실시간 스펙트럼) + 오른쪽 고른 밴드의 세부 조절 */
+function EqEditor({ params, locked, dim, spectrum, onChange }: EqEditorProps) {
   const [selected, setSelected] = useState(2)
+  const [analyzer, setAnalyzer] = useAnalyzerSetting()
   if (!Array.isArray(params.bands)) {
     return <p className="fx-empty">예전 형식의 EQ예요. ✕로 빼고 다시 넣어주세요</p>
   }
@@ -220,8 +254,18 @@ function EqEditor({ params, locked, dim, onChange }: EqEditorProps) {
         dim={dim}
         onSelect={setSelected}
         onChange={changeBand}
+        spectrum={analyzer ? spectrum : undefined}
       />
       <div className="eq-side">
+        <button
+          className={`fx-toggle eq-analyzer ${analyzer ? 'on' : ''}`}
+          aria-pressed={analyzer}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setAnalyzer(!analyzer)}
+          title="그래프 뒤에 실시간 스펙트럼 (파랑: EQ 뒤 · 흰 선: EQ 전)"
+        >
+          Analyzer
+        </button>
         <div className="eq-band-picker" role="radiogroup" aria-label="Band">
           {params.bands.map((b, i) => (
             <button

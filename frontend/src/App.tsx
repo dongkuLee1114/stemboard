@@ -315,6 +315,10 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   }, [engine, project.tracks, effectsAllowed, project.master_gain_db, rmSettings, project.bpm])
   const readMeter = useCallback(() => engine.readMeter(), [engine])
   const getReduction = useCallback((effectId: number) => engine.gainReduction(effectId), [engine])
+  const getSpectrum = useCallback(
+    (effectId: number, pre: Float32Array<ArrayBuffer>, post: Float32Array<ArrayBuffer>) => engine.spectrum(effectId, pre, post),
+    [engine],
+  )
 
   // 재생 중에 클립 배치나 BPM이 바뀌면, 지금 위치에서 다시 예약해서 바뀐 내용을 들려준다
   const arrangement = useMemo(
@@ -855,6 +859,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           plan={plan}
           bpm={project.bpm}
           getReduction={getReduction}
+          getSpectrum={getSpectrum}
           onAdd={(type) => void addEffectAction(fxTrack, type)}
           onChange={changeEffect}
           onDelete={(effect) => void removeEffect(effect)}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { EqBand } from '../api'
 import { bandToBiquad } from '../audio/dsp'
+import { isSilent, SPECTRUM_FFT_SIZE, spectrumColumns, spectrumY } from '../audio/spectrum'
 import {
   EQ_BAND_COLORS as BAND_COLORS,
   EQ_FREQ,
@@ -53,6 +54,13 @@ function nodePos(band: EqBand) {
   return { x: xOf(band.freq_hz), y: yOf(usesGain(band.type) ? band.gain_db : 0) }
 }
 
+/** 스펙트럼 칸 (2px마다 하나) */
+const COLUMNS = WIDTH / 2
+const COLUMN_EDGES = Float64Array.from({ length: COLUMNS + 1 }, (_, i) => hzOf((i / COLUMNS) * WIDTH))
+
+/** EQ 전·후 스펙트럼을 채워 주는 함수 (샘플레이트, 지금 소리에 안 걸려 있으면 null) */
+export type SpectrumSource = (pre: Float32Array<ArrayBuffer>, post: Float32Array<ArrayBuffer>) => number | null
+
 interface Props {
   bands: EqBand[]
   selected: number
@@ -61,20 +69,94 @@ interface Props {
   dim: boolean
   onSelect: (index: number) => void
   onChange: (index: number, patch: Partial<EqBand>) => void
+  /** 있으면 그래프 뒤에 실시간 스펙트럼을 그린다 */
+  spectrum?: SpectrumSource
 }
 
 /**
  * EQ 그래프 (가로: 20 Hz ~ 20 kHz 로그, 세로: ±20 dB).
  * 점 끌기: 주파수·게인 · 휠: Q · 더블클릭: 게인 0 · 우클릭: 밴드 켜기/끄기
  */
-export function EqGraph({ bands, selected, disabled, dim, onSelect, onChange }: Props) {
+export function EqGraph({ bands, selected, disabled, dim, onSelect, onChange, spectrum }: Props) {
   const ref = useRef<HTMLCanvasElement>(null)
+  const specRef = useRef<HTMLCanvasElement>(null)
   const [hover, setHover] = useState<number | null>(null)
   const drag = useRef<{ index: number; dx: number; dy: number } | null>(null)
   const latest = useRef({ bands, selected, hover, disabled, onChange })
   useEffect(() => {
     latest.current = { bands, selected, hover, disabled, onChange }
   })
+
+  // ---------- 실시간 스펙트럼 (뒤쪽 캔버스, 매 프레임) ----------
+  // 함수는 매번 새로 오므로 ref로 들고, 켜고 끌 때만 루프를 다시 시작한다
+  const spectrumRef = useRef(spectrum)
+  useEffect(() => {
+    spectrumRef.current = spectrum
+  })
+  const spectrumOn = spectrum !== undefined
+  useEffect(() => {
+    const canvas = specRef.current
+    if (!canvas) return
+    const dpr = window.devicePixelRatio || 1
+    canvas.width = WIDTH * dpr
+    canvas.height = HEIGHT * dpr
+    const g = canvas.getContext('2d')!
+    g.setTransform(dpr, 0, 0, dpr, 0, 0)
+    g.clearRect(0, 0, WIDTH, HEIGHT)
+    if (!spectrumOn) return
+
+    const pre = new Float32Array(SPECTRUM_FFT_SIZE / 2)
+    const post = new Float32Array(SPECTRUM_FFT_SIZE / 2)
+    const preCols = new Float32Array(COLUMNS)
+    const postCols = new Float32Array(COLUMNS)
+    let frame = 0
+    let blank = true
+
+    const path = (cols: Float32Array) => {
+      g.beginPath()
+      for (let c = 0; c < COLUMNS; c++) {
+        const x = ((c + 0.5) / COLUMNS) * WIDTH
+        const y = spectrumY(cols[c]) * HEIGHT
+        if (c === 0) g.moveTo(0, y)
+        g.lineTo(x, y)
+      }
+      g.lineTo(WIDTH, spectrumY(cols[COLUMNS - 1]) * HEIGHT)
+    }
+
+    const draw = () => {
+      frame = requestAnimationFrame(draw)
+      const sr = spectrumRef.current?.(pre, post) ?? null
+      if (sr !== null) {
+        spectrumColumns(pre, sr, COLUMN_EDGES, preCols)
+        spectrumColumns(post, sr, COLUMN_EDGES, postCols)
+      }
+      if (sr === null || (isSilent(preCols) && isSilent(postCols))) {
+        if (!blank) g.clearRect(0, 0, WIDTH, HEIGHT)
+        blank = true
+        return
+      }
+      blank = false
+      g.clearRect(0, 0, WIDTH, HEIGHT)
+      // EQ 뒤 소리: 채운 모양
+      path(postCols)
+      g.lineTo(WIDTH, HEIGHT)
+      g.lineTo(0, HEIGHT)
+      g.closePath()
+      g.fillStyle = 'rgba(110, 160, 255, 0.16)'
+      g.fill()
+      path(postCols)
+      g.strokeStyle = 'rgba(140, 180, 255, 0.55)'
+      g.lineWidth = 1
+      g.stroke()
+      // EQ 전 소리: 옅은 선 (EQ로 무엇이 바뀌었는지 비교)
+      path(preCols)
+      g.strokeStyle = 'rgba(230, 232, 240, 0.22)'
+      g.lineWidth = 1
+      g.stroke()
+    }
+    frame = requestAnimationFrame(draw)
+    return () => cancelAnimationFrame(frame)
+  }, [spectrumOn])
 
   // ---------- 그리기 ----------
   useEffect(() => {
@@ -238,55 +320,60 @@ export function EqGraph({ bands, selected, disabled, dim, onSelect, onChange }: 
   }, [])
 
   return (
-    <canvas
-      ref={ref}
-      className={`eq-graph ${disabled ? 'disabled' : ''}`}
-      style={{ width: WIDTH, height: HEIGHT, cursor: disabled ? 'not-allowed' : hover !== null ? 'grab' : 'default' }}
-      title={disabled ? undefined : '점 끌기: 주파수·게인 · 휠: Q · 더블클릭: 게인 0 · 우클릭: 밴드 켜기/끄기'}
-      onPointerDown={(e) => {
-        if (disabled || e.button !== 0) return
-        const { x, y } = pointerAt(e)
-        const index = nodeAt(x, y)
-        if (index === null) return
-        e.preventDefault()
-        e.currentTarget.setPointerCapture(e.pointerId)
-        onSelect(index)
-        const p = nodePos(bands[index])
-        drag.current = { index, dx: p.x - x, dy: p.y - y }
-        if (!bands[index].on) onChange(index, { on: true }) // 꺼진 밴드를 끌면 켠다
-      }}
-      onPointerMove={(e) => {
-        const { x, y } = pointerAt(e)
-        const d = drag.current
-        if (!d) {
-          if (!disabled) setHover(nodeAt(x, y))
-          return
-        }
-        const band = bands[d.index]
-        const patch: Partial<EqBand> = {
-          freq_hz: quantize(EQ_FREQ, hzOf(Math.min(WIDTH, Math.max(0, x + d.dx)))),
-        }
-        if (usesGain(band.type)) patch.gain_db = quantize(EQ_GAIN, dbOf(y + d.dy))
-        if (patch.freq_hz !== band.freq_hz || (patch.gain_db ?? band.gain_db) !== band.gain_db) onChange(d.index, patch)
-      }}
-      onPointerUp={() => (drag.current = null)}
-      onPointerCancel={() => (drag.current = null)}
-      onPointerLeave={() => !drag.current && setHover(null)}
-      onDoubleClick={(e) => {
-        if (disabled) return
-        const { x, y } = pointerAt(e)
-        const index = nodeAt(x, y)
-        if (index !== null && usesGain(bands[index].type) && bands[index].gain_db !== 0) onChange(index, { gain_db: 0 })
-      }}
-      onContextMenu={(e) => {
-        e.preventDefault()
-        if (disabled) return
-        const { x, y } = pointerAt(e)
-        const index = nodeAt(x, y)
-        if (index === null) return
-        onSelect(index)
-        onChange(index, { on: !bands[index].on })
-      }}
-    />
+    <div className="eq-graph-wrap" style={{ width: WIDTH, height: HEIGHT }}>
+      <canvas ref={specRef} className="eq-spectrum" style={{ width: WIDTH, height: HEIGHT }} aria-hidden />
+      <canvas
+        ref={ref}
+        className={`eq-graph ${disabled ? 'disabled' : ''}`}
+        style={{ width: WIDTH, height: HEIGHT, cursor: disabled ? 'not-allowed' : hover !== null ? 'grab' : 'default' }}
+        title={disabled ? undefined : '점 끌기: 주파수·게인 · 휠: Q · 더블클릭: 게인 0 · 우클릭: 밴드 켜기/끄기'}
+        onPointerDown={(e) => {
+          if (disabled || e.button !== 0) return
+          const { x, y } = pointerAt(e)
+          const index = nodeAt(x, y)
+          if (index === null) return
+          e.preventDefault()
+          e.currentTarget.setPointerCapture(e.pointerId)
+          onSelect(index)
+          const p = nodePos(bands[index])
+          drag.current = { index, dx: p.x - x, dy: p.y - y }
+          if (!bands[index].on) onChange(index, { on: true }) // 꺼진 밴드를 끌면 켠다
+        }}
+        onPointerMove={(e) => {
+          const { x, y } = pointerAt(e)
+          const d = drag.current
+          if (!d) {
+            if (!disabled) setHover(nodeAt(x, y))
+            return
+          }
+          const band = bands[d.index]
+          const patch: Partial<EqBand> = {
+            freq_hz: quantize(EQ_FREQ, hzOf(Math.min(WIDTH, Math.max(0, x + d.dx)))),
+          }
+          if (usesGain(band.type)) patch.gain_db = quantize(EQ_GAIN, dbOf(y + d.dy))
+          if (patch.freq_hz !== band.freq_hz || (patch.gain_db ?? band.gain_db) !== band.gain_db)
+            onChange(d.index, patch)
+        }}
+        onPointerUp={() => (drag.current = null)}
+        onPointerCancel={() => (drag.current = null)}
+        onPointerLeave={() => !drag.current && setHover(null)}
+        onDoubleClick={(e) => {
+          if (disabled) return
+          const { x, y } = pointerAt(e)
+          const index = nodeAt(x, y)
+          if (index !== null && usesGain(bands[index].type) && bands[index].gain_db !== 0)
+            onChange(index, { gain_db: 0 })
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          if (disabled) return
+          const { x, y } = pointerAt(e)
+          const index = nodeAt(x, y)
+          if (index === null) return
+          onSelect(index)
+          onChange(index, { on: !bands[index].on })
+        }}
+      />
+    </div>
   )
 }

@@ -1,4 +1,5 @@
 import type { CompressorParams, DelayParams, Effect, EffectParams, EqParams, ReverbParams } from '../api'
+import { SPECTRUM_FFT_SIZE, SPECTRUM_SMOOTHING } from './spectrum'
 import { SPACER_PROCESSOR, spacerNormalized } from './virtualSpacer'
 import { EQ_BAND_COUNT } from './effectSpecs'
 import {
@@ -35,6 +36,8 @@ export interface EffectUnit {
   dispose(): void
   /** 컴프레서가 지금 줄이고 있는 양 (dB, 0 또는 음수) */
   reduction(): number
+  /** EQ 전·후 소리의 주파수 분석기 (EQ만. 그래프 뒤에 스펙트럼을 그릴 때) */
+  readonly analysers?: { pre: AnalyserNode; post: AnalyserNode }
 }
 
 const SMOOTHING = 0.015
@@ -49,14 +52,34 @@ function setParam(ctx: BaseAudioContext, param: AudioParam, value: number, smoot
 }
 
 /** 파라메트릭 EQ: 밴드마다 필터 하나, 8개를 직렬로 */
+function analyser(ctx: BaseAudioContext): AnalyserNode {
+  const a = ctx.createAnalyser()
+  a.fftSize = SPECTRUM_FFT_SIZE
+  a.smoothingTimeConstant = SPECTRUM_SMOOTHING
+  return a
+}
+
 function createEq(ctx: BaseAudioContext): EffectUnit {
+  const input = ctx.createGain() // 소리는 그대로 (EQ 전 소리를 분석기로도 보내려고 둔 연결점)
   const filters = Array.from({ length: EQ_BAND_COUNT }, () => ctx.createBiquadFilter())
+  input.connect(filters[0])
   for (let i = 0; i < filters.length - 1; i++) filters[i].connect(filters[i + 1])
+  const last = filters[filters.length - 1]
+  // 출구도 따로 둔다: 엔진이 이펙트 순서를 바꿀 때 output.disconnect()를 하는데,
+  // 마지막 필터를 그대로 출구로 쓰면 EQ 뒤 분석기 연결까지 같이 끊긴다
+  const output = ctx.createGain()
+  last.connect(output)
+  // 분석기는 소리를 내보내지 않는다 (가지만 쳐서 들어 본다)
+  const pre = analyser(ctx)
+  const post = analyser(ctx)
+  input.connect(pre)
+  last.connect(post)
 
   return {
     type: 'eq',
-    input: filters[0],
-    output: filters[filters.length - 1],
+    input,
+    output,
+    analysers: { pre, post },
     latency: 0,
     update(params, smooth) {
       eqBands(params as EqParams, ctx.sampleRate).forEach((band, i) => {
@@ -68,7 +91,11 @@ function createEq(ctx: BaseAudioContext): EffectUnit {
       })
     },
     dispose() {
+      input.disconnect()
       for (const f of filters) f.disconnect()
+      output.disconnect()
+      pre.disconnect()
+      post.disconnect()
     },
     reduction: () => 0,
   }

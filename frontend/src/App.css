@@ -886,12 +886,25 @@
   align-items: center;
 }
 
-.eq-graph {
-  display: block;
+/* 그래프 두 겹: 뒤 = 실시간 스펙트럼, 앞 = EQ 곡선·점 (앞 캔버스는 투명) */
+.eq-graph-wrap {
+  position: relative;
   flex: none;
+  box-sizing: content-box;
   background: #1a1b21;
   border: 1px solid #2c2e38;
   border-radius: 4px;
+  overflow: hidden;
+}
+
+.eq-spectrum,
+.eq-graph {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+
+.eq-graph {
   touch-action: none;
 }
 
@@ -2230,4 +2243,8 @@
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.eq-analyzer {
+  align-self: flex-start;
 }
