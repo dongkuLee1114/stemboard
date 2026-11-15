@@ -55,7 +55,7 @@ export interface Clip {
   stretch_mode: StretchMode
 }
 
-export type EffectType = 'eq' | 'compressor' | 'delay'
+export type EffectType = 'eq' | 'compressor' | 'delay' | 'reverb'
 
 export type EqBandType = 'low_cut' | 'low_shelf' | 'peak' | 'notch' | 'high_shelf' | 'high_cut'
 
@@ -115,6 +115,19 @@ export interface DelayParams {
   mix_pct: number
 }
 
+/** virtualSpacer 리버브 (백엔드 ReverbParams와 같은 모양) */
+export interface ReverbParams {
+  room_size_pct: number
+  decay_s: number
+  pre_delay_ms: number
+  low_cut_hz: number
+  high_cut_hz: number
+  width_pct: number
+  /** 0 = 초기 반사만, 100 = 잔향 꼬리만 */
+  early_late_pct: number
+  mix_pct: number
+}
+
 interface EffectBase {
   id: number
   track_id: number
@@ -128,8 +141,9 @@ export type Effect =
   | (EffectBase & { type: 'eq'; params: EqParams })
   | (EffectBase & { type: 'compressor'; params: CompressorParams })
   | (EffectBase & { type: 'delay'; params: DelayParams })
+  | (EffectBase & { type: 'reverb'; params: ReverbParams })
 
-export type EffectParams = EqParams | CompressorParams | DelayParams
+export type EffectParams = EqParams | CompressorParams | DelayParams | ReverbParams
 
 export interface Track {
   id: number
@@ -568,7 +582,7 @@ export const addEffect = (trackId: number, type: EffectType, params?: Partial<Ef
 /** params는 보낸 키만 바뀐다 (EQ는 bands 8개를 통째로) */
 export type EffectPatch = {
   enabled?: boolean
-  params?: Partial<EqParams> | Partial<CompressorParams> | Partial<DelayParams>
+  params?: Partial<EqParams> | Partial<CompressorParams> | Partial<DelayParams> | Partial<ReverbParams>
 }
 
 /** 켜기/끄기·설정값 바꾸기 (Pro 전용). params는 보낸 값만 바뀐다 */

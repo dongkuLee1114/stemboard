@@ -171,7 +171,7 @@ class StemsDeleted(BaseModel):
 
 # ---------- 이펙트 ----------
 
-EffectTypeName = Literal["eq", "compressor", "delay"]
+EffectTypeName = Literal["eq", "compressor", "delay", "reverb"]
 
 
 EQ_BAND_COUNT = 8
@@ -247,7 +247,28 @@ class DelayParams(BaseModel):
     mix_pct: float = Field(default=30, ge=0, le=100)
 
 
-EFFECT_PARAMS: dict[str, type[BaseModel]] = {"eq": EqParams, "compressor": CompressorParams, "delay": DelayParams}
+class ReverbParams(BaseModel):
+    """virtualSpacer (Dankidz의 VST3 리버브를 웹으로 옮긴 것). 기본값은 원본 플러그인의 기본값.
+    원본은 0~1 값을 쓰고, 여기서는 화면에 보이는 단위로 저장한다 (브라우저가 0~1로 바꿔서 계산)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    room_size_pct: float = Field(default=50, ge=0, le=100)
+    decay_s: float = Field(default=0.864, ge=0.4, le=12)  # 원본: 0.4 + d² × 11.6
+    pre_delay_ms: float = Field(default=0, ge=0, le=200)
+    low_cut_hz: float = Field(default=20, ge=20, le=500)
+    high_cut_hz: float = Field(default=20000, ge=3000, le=20000)
+    width_pct: float = Field(default=100, ge=0, le=200)  # 0 = 잔향이 모노, 100 = 그대로, 200 = 두 배로 넓게
+    early_late_pct: float = Field(default=50, ge=0, le=100)  # 0 = 초기 반사만, 100 = 잔향 꼬리만
+    mix_pct: float = Field(default=50, ge=0, le=100)
+
+
+EFFECT_PARAMS: dict[str, type[BaseModel]] = {
+    "eq": EqParams,
+    "compressor": CompressorParams,
+    "delay": DelayParams,
+    "reverb": ReverbParams,
+}
 
 
 class EffectOut(BaseModel):

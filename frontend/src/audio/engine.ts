@@ -6,6 +6,7 @@ import { createEffectUnit, type EffectUnit } from './effects'
 import { ENVELOPE_PROCESSOR } from './envelope'
 // 오디오 스레드에서 도는 엔벨로프 처리기. Vite가 따로 묶어서 주소(URL)만 준다
 import envelopeWorkletUrl from './envelope.worklet.ts?worker&url'
+import spacerWorkletUrl from './virtualSpacer.worklet.ts?worker&url'
 import { planRingMod, rectifierCurve, type RingModSettings } from './ringMod'
 import { dbToGain, planPlayback, trackGain, type ScheduledClip } from './schedule'
 
@@ -89,6 +90,7 @@ export class AudioEngine {
   /** Attack/Release 엔벨로프 처리기 (불러오기 전이나 실패하면 null → 엔벨로프 없이 순수 RMSC) */
   private envelope: AudioWorkletNode | null = null
   private envelopeReady: Promise<void> = Promise.resolve()
+  private spacerReady: Promise<void> = Promise.resolve()
   private modBus: GainNode | null = null
   private modDrive: GainNode | null = null
   private modLpf: BiquadFilterNode | null = null
@@ -136,6 +138,10 @@ export class AudioEngine {
       this.modBus.connect(this.modDrive).connect(rectifier).connect(this.modLpf).connect(this.modOut)
 
       // 엔벨로프 처리기를 불러오면 정류기와 LPF 사이에 끼운다
+      // 리버브(virtualSpacer) 처리기도 같이 불러 둔다 (이펙트를 만들 때 준비될 때까지 기다림)
+      this.spacerReady = ctx.audioWorklet
+        .addModule(spacerWorkletUrl)
+        .catch((err) => console.warn('virtualSpacer 처리기를 불러오지 못했습니다 (리버브 없이 원음만)', err))
       this.envelopeReady = ctx.audioWorklet
         .addModule(envelopeWorkletUrl)
         .then(() => {
@@ -154,10 +160,14 @@ export class AudioEngine {
     return this.ctx !== null
   }
 
-  /** 오디오 처리기(Attack/Release)까지 준비될 때까지 기다린다 */
+  /** 오디오 처리기(Attack/Release, 리버브)까지 준비될 때까지 기다린다 */
   async whenReady() {
     this.context()
-    await this.envelopeReady
+    await Promise.all([this.envelopeReady, this.spacerReady])
+  }
+
+  private unitEnv() {
+    return { bpm: this.options.bpm, worklets: this.spacerReady }
   }
 
   get isPlaying() {
@@ -414,10 +424,10 @@ export class AudioEngine {
     for (const effect of effects) {
       const unit = nodes.units.get(effect.id)
       if (unit && unit.type === effect.type) {
-        unit.update(effect.params, true, { bpm: this.options.bpm })
+        unit.update(effect.params, true, this.unitEnv())
       } else {
         unit?.dispose()
-        nodes.units.set(effect.id, createEffectUnit(ctx, effect, { bpm: this.options.bpm }))
+        nodes.units.set(effect.id, createEffectUnit(ctx, effect, this.unitEnv()))
       }
     }
 

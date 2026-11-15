@@ -7,6 +7,7 @@ import {
   DELAY_PARAMS,
   DELAY_TIME_MS,
   EFFECT_NAMES,
+  REVERB_PARAMS,
   EFFECT_TYPES,
   EQ_BAND_COLORS,
   EQ_BAND_TYPES,
@@ -164,6 +165,20 @@ function EffectCard({ effect, index, count, locked, bpm, getReduction, onChange,
           <EqEditor params={effect.params} locked={locked} dim={locked || !on} onChange={onChange} />
         ) : effect.type === 'delay' ? (
           <DelayEditor params={effect.params} locked={locked} bpm={bpm} onChange={onChange} />
+        ) : effect.type === 'reverb' ? (
+          <div className="fx-knobs-row">
+            <div className="fx-knobs fx-knobs-spacer">
+              {REVERB_PARAMS.map((p) => (
+                <Knob
+                  key={p.key}
+                  spec={p}
+                  value={effect.params[p.key]}
+                  disabled={locked}
+                  onChange={(v) => onChange({ params: { [p.key]: v } })}
+                />
+              ))}
+            </div>
+          </div>
         ) : (
           <CompressorEditor
             params={effect.params}

@@ -1,4 +1,5 @@
-import type { CompressorParams, DelayParams, Effect, EffectParams, EqParams } from '../api'
+import type { CompressorParams, DelayParams, Effect, EffectParams, EqParams, ReverbParams } from '../api'
+import { SPACER_PROCESSOR, spacerNormalized } from './virtualSpacer'
 import { EQ_BAND_COUNT } from './effectSpecs'
 import {
   COMPRESSOR_LATENCY,
@@ -14,6 +15,8 @@ import {
 /** 이펙트가 알아야 하는 프로젝트 정보 (딜레이의 BPM 동기화 등) */
 export interface UnitEnv {
   bpm: number
+  /** 리버브 처리기(AudioWorklet)를 불러오면 끝나는 약속. 없으면 이미 불러온 것으로 본다 */
+  worklets?: Promise<void>
 }
 
 /**
@@ -204,8 +207,66 @@ function createDelay(ctx: BaseAudioContext): EffectUnit {
   }
 }
 
+/**
+ * virtualSpacer 리버브: 원본 C++을 옮긴 계산을 오디오 스레드(AudioWorklet)에서 그대로 돌린다.
+ * 처리기를 아직 불러오는 중이면 그동안은 원음을 그대로 보내고, 준비되면 끼워 넣는다.
+ */
+function createReverb(ctx: BaseAudioContext, ready: Promise<void>): EffectUnit {
+  const input = ctx.createGain()
+  const output = ctx.createGain()
+  input.connect(output) // 준비될 때까지 통과
+  let node: AudioWorkletNode | null = null
+  let latest: ReverbParams | null = null
+  let disposed = false
+
+  void ready.then(() => {
+    if (disposed) return
+    try {
+      node = new AudioWorkletNode(ctx, SPACER_PROCESSOR, {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        channelCount: 2,
+        channelCountMode: 'explicit', // 모노 입력도 양쪽 같게 펼쳐서
+      })
+    } catch (err) {
+      console.warn('virtualSpacer를 만들지 못해 원음만 보냅니다', err)
+      return
+    }
+    if (latest) node.port.postMessage(spacerNormalized(latest))
+    input.disconnect()
+    input.connect(node).connect(output)
+  })
+
+  return {
+    type: 'reverb',
+    input,
+    output,
+    latency: 0,
+    update(params) {
+      latest = params as ReverbParams
+      node?.port.postMessage(spacerNormalized(latest))
+    },
+    dispose() {
+      disposed = true
+      input.disconnect()
+      node?.disconnect()
+      node?.port.close()
+      output.disconnect()
+    },
+    reduction: () => 0,
+  }
+}
+
 export function createEffectUnit(ctx: BaseAudioContext, effect: Pick<Effect, 'type' | 'params'>, env: UnitEnv): EffectUnit {
-  const unit = effect.type === 'eq' ? createEq(ctx) : effect.type === 'delay' ? createDelay(ctx) : createCompressor(ctx)
+  const unit =
+    effect.type === 'eq'
+      ? createEq(ctx)
+      : effect.type === 'delay'
+        ? createDelay(ctx)
+        : effect.type === 'reverb'
+          ? createReverb(ctx, env.worklets ?? Promise.resolve())
+          : createCompressor(ctx)
   unit.update(effect.params, false, env) // 처음엔 바로 정확한 값으로
   return unit
 }

@@ -121,7 +121,7 @@ def test_add_rejects_bad_params(client, track, type_, params):
 
 
 def test_add_rejects_unknown_type(client, track):
-    assert add_effect(client, track["id"], "reverb").status_code == 422
+    assert add_effect(client, track["id"], "chorus").status_code == 422
 
 
 def test_add_to_missing_track(client):

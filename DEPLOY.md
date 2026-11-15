@@ -58,3 +58,8 @@ Cloudflare → R2 → `stemboard-audio` → Settings → CORS Policy:
 ## 무료 플랜 주의
 
 - 15분 동안 접속이 없으면 서버가 잠든다. 다음 첫 접속은 1분 가까이 걸린다 → 시연 5분 전에 한 번 접속해 둘 것.
+
+## 이펙트
+
+EQ · Compressor · Delay · virtualSpacer(리버브)는 모두 브라우저에서 계산한다 (서버는 설정값만 저장).
+virtualSpacer는 원본 VST3 C++ 코드를 옮긴 것이고, `tools/virtualspacer-reference/`로 원본과 비교할 수 있다.

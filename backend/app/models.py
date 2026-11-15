@@ -29,6 +29,7 @@ class EffectType(StrEnum):
     EQ = "eq"
     COMPRESSOR = "compressor"
     DELAY = "delay"
+    REVERB = "reverb"
 
 
 class StretchMode(StrEnum):
@@ -197,7 +198,7 @@ class Effect(Base):
 
     __tablename__ = "effects"
     __table_args__ = (
-        CheckConstraint("type IN ('eq', 'compressor', 'delay')", name="ck_effects_type"),
+        CheckConstraint("type IN ('eq', 'compressor', 'delay', 'reverb')", name="ck_effects_type"),
         CheckConstraint("position >= 0", name="ck_effects_position"),
     )
 

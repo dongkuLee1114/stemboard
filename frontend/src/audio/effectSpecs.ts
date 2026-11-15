@@ -1,4 +1,14 @@
-import type { CompressorParams, DelayParams, DelayTime, EffectParams, EffectType, EqBand, EqBandType, EqParams } from '../api'
+import type {
+  CompressorParams,
+  DelayParams,
+  DelayTime,
+  EffectParams,
+  EffectType,
+  EqBand,
+  EqBandType,
+  EqParams,
+  ReverbParams,
+} from '../api'
 
 /**
  * 이펙트 설정값 정의 (화면의 노브와 기본값). 이펙트 용어는 DAW 공통이라 영어로 쓴다.
@@ -16,7 +26,7 @@ export interface ParamSpec {
   default: number
   step: number
   /** pct: 0~1 값을 %로 표시 / percent: 이미 0~100인 값 */
-  unit: 'hz' | 'db' | 'ms' | 'ratio' | 'q' | 'pct' | 'percent'
+  unit: 'hz' | 'db' | 'ms' | 's' | 'ratio' | 'q' | 'pct' | 'percent'
   curve: Curve
   /** 가운데(0)를 기준으로 양쪽으로 움직이는 값 (EQ 게인) */
   bipolar?: boolean
@@ -30,6 +40,7 @@ export const EFFECT_NAMES: Record<EffectType, { name: string; short: string }> =
   eq: { name: 'Parametric EQ', short: 'EQ' },
   compressor: { name: 'Compressor', short: 'Comp' },
   delay: { name: 'Delay', short: 'Delay' },
+  reverb: { name: 'virtualSpacer', short: 'Spacer' },
 }
 
 export const EFFECT_TYPES = Object.keys(EFFECT_NAMES) as EffectType[]
@@ -120,6 +131,24 @@ export function defaultDelay(): DelayParams {
   return { time: '1/8D', time_ms: DELAY_TIME_MS.default, ping_pong: false, ...knobs } as DelayParams
 }
 
+// ---------- virtualSpacer (리버브) ----------
+
+/** 원본 플러그인의 노브 순서. Decay는 원본처럼 노브 위치의 제곱(pow2)으로 늘어난다 */
+export const REVERB_PARAMS: (ParamSpec & { key: keyof ReverbParams })[] = [
+  { key: 'room_size_pct', label: 'Room Size', min: 0, max: 100, default: 50, step: 1, unit: 'percent', curve: 'linear' },
+  { key: 'decay_s', label: 'Decay', min: 0.4, max: 12, default: 0.864, step: 0.001, unit: 's', curve: 'pow2' },
+  { key: 'pre_delay_ms', label: 'Pre-Delay', min: 0, max: 200, default: 0, step: 1, unit: 'ms', curve: 'linear' },
+  { key: 'low_cut_hz', label: 'Low Cut', min: 20, max: 500, default: 20, step: 1, unit: 'hz', curve: 'linear' },
+  { key: 'high_cut_hz', label: 'High Cut', min: 3000, max: 20000, default: 20000, step: 10, unit: 'hz', curve: 'linear' },
+  { key: 'width_pct', label: 'Width', min: 0, max: 200, default: 100, step: 1, unit: 'percent', curve: 'linear' },
+  { key: 'early_late_pct', label: 'Early/Late', min: 0, max: 100, default: 50, step: 1, unit: 'percent', curve: 'linear' },
+  { key: 'mix_pct', label: 'Mix', min: 0, max: 100, default: 50, step: 1, unit: 'percent', curve: 'linear' },
+]
+
+export function defaultReverb(): ReverbParams {
+  return Object.fromEntries(REVERB_PARAMS.map((p) => [p.key, p.default])) as unknown as ReverbParams
+}
+
 // ---------- 마스터 · 링 모듈레이션 ----------
 
 export const MASTER_GAIN: ParamSpec = {
@@ -157,10 +186,12 @@ export function defaultCompressor(): CompressorParams {
 export function defaultParams(type: 'eq'): EqParams
 export function defaultParams(type: 'compressor'): CompressorParams
 export function defaultParams(type: 'delay'): DelayParams
+export function defaultParams(type: 'reverb'): ReverbParams
 export function defaultParams(type: EffectType): EffectParams
 export function defaultParams(type: EffectType): EffectParams {
   if (type === 'eq') return { bands: defaultEqBands() }
   if (type === 'delay') return defaultDelay()
+  if (type === 'reverb') return defaultReverb()
   return defaultCompressor()
 }
 
@@ -238,6 +269,8 @@ export function formatParam(spec: ParamSpec, value: number): string {
       return `${value > 0 && spec.bipolar ? '+' : ''}${value.toFixed(1)} dB`
     case 'ms':
       return value < 10 ? `${value.toFixed(1)} ms` : `${Math.round(value)} ms`
+    case 's':
+      return value < 10 ? `${value.toFixed(2)} s` : `${value.toFixed(1)} s`
     case 'ratio':
       return `${value.toFixed(1)}:1`
     case 'q':
