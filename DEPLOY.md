@@ -31,7 +31,13 @@
 3번이 실패하면(예: R2 CORS 미설정) 자동으로 예전 방식(서버 경유)으로 올린다. 느리지만 동작은 한다.
 로컬 개발(`STORAGE_BACKEND=local`)에서는 항상 예전 방식이다.
 
-## R2 CORS (3번에 필요)
+## 스템 받기 (재생)
+
+- 올린 사람: 방금 올린 파일을 브라우저가 그대로 다시 써서(다운로드 없음) 배치·재생이 바로 된다.
+- 다른 브라우저: `/api/stems/{id}/audio`가 R2 다운로드 주소로 넘겨준다(307). 파일 내용이 바뀌지 않는 구조라 브라우저가 영구 캐시한다.
+- R2에서 못 받으면(CORS에 GET이 없는 등) 자동으로 `?via=server`(서버 경유)로 다시 받는다.
+
+## R2 CORS (업로드 PUT · 다운로드 GET)
 
 Cloudflare → R2 → `stemboard-audio` → Settings → CORS Policy:
 
@@ -39,7 +45,7 @@ Cloudflare → R2 → `stemboard-audio` → Settings → CORS Policy:
 [
   {
     "AllowedOrigins": ["https://<Render 주소>.onrender.com"],
-    "AllowedMethods": ["PUT"],
+    "AllowedMethods": ["GET", "PUT"],
     "AllowedHeaders": ["content-type"],
     "MaxAgeSeconds": 3600
   }

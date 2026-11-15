@@ -157,6 +157,8 @@ export interface WavAnalysis {
   sha256: string
   /** int8 피크를 base64로 (서버로 그대로 보냄) */
   peaks: string
+  /** 같은 피크 (이 브라우저에서 바로 파형을 그릴 때) */
+  peakData: Int8Array
 }
 
 /** 파일을 한 번 읽어서 헤더·해시·파형을 모두 구한다 */
@@ -165,5 +167,5 @@ export async function analyzeWav(file: Blob): Promise<WavAnalysis> {
   const info = parseWav(buffer)
   const peaks = computePeaks(buffer, info)
   const sha256 = await sha256Hex(buffer)
-  return { info, sha256, peaks: toBase64(new Uint8Array(peaks.buffer)) }
+  return { info, sha256, peaks: toBase64(new Uint8Array(peaks.buffer)), peakData: peaks }
 }

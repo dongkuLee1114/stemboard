@@ -120,13 +120,14 @@ def r2_client(db, r2):
 
 
 def test_upload_play_peaks_delete_on_r2(r2_client, r2):
+    # (오디오는 R2 주소로 보내는 게 기본이라, 여기서는 서버가 직접 보내는 경로 via=server로 확인)
     project = r2_client.post("/api/projects", json={"name": "R2", "bpm": 120}).json()
     data = wav_bytes(seconds=0.5, value=0.25)
     stem = upload(r2_client, project["id"], data).json()
     stored = keys(r2)
     assert len(stored) == 2 and stored[0].startswith("peaks/") and stored[1].startswith("stems/")
 
-    audio = r2_client.get(f"/api/stems/{stem['id']}/audio")
+    audio = r2_client.get(f"/api/stems/{stem['id']}/audio?via=server")
     assert audio.status_code == 200
     assert audio.content == data
     assert audio.headers["content-length"] == str(len(data))
@@ -167,7 +168,8 @@ def test_presigned_put_then_size_and_head(r2):
 
     assert requests.put(url, data=b"RIFF1234WAVEfmt ", headers={"Content-Type": "audio/wav"}).status_code == 200
     assert r2.size("stems/ab/x.wav") == 16
-    assert r2.read_head("stems/ab/x.wav", 12) == b"RIFF1234WAVE"
+    assert r2.read_head("stems/ab/x.wav", 12) == (b"RIFF1234WAVE", 16)
+    assert r2.read_head("stems/ab/missing.wav", 12) is None
 
 
 def test_real_r2_presigned_url_shape():
@@ -186,3 +188,37 @@ def test_size_missing_is_none(r2):
 def test_presigned_put_rejects_bad_key(r2):
     with pytest.raises(ValueError):
         r2.presigned_put("../evil.wav", "audio/wav")
+
+
+# ---------- 브라우저가 R2에서 바로 받는 주소 ----------
+
+
+def test_presigned_get_downloads_with_cache_headers(r2):
+    import requests
+
+    r2.save("stems/ab/x.wav", io.BytesIO(b"RIFFdataWAVE"))
+    url = r2.presigned_get("stems/ab/x.wav", "audio/wav")
+    res = requests.get(url)
+    assert res.status_code == 200 and res.content == b"RIFFdataWAVE"
+    assert res.headers["Content-Type"] == "audio/wav"
+    assert res.headers["Cache-Control"] == "private, max-age=31536000, immutable"
+
+
+def test_presigned_get_reuses_url_for_a_day_then_renews():
+    t = [1_000_000.0]
+    s = R2Storage.connect("abc123", "key", "secret", "stemboard-audio")
+    s.clock = lambda: t[0]
+    first = s.presigned_get("stems/ab/x.wav", "audio/wav")
+    t[0] += 3600
+    assert s.presigned_get("stems/ab/x.wav", "audio/wav") == first  # 같은 주소 → 브라우저 캐시 그대로
+    t[0] += 24 * 3600
+    s.presigned_get("stems/ab/x.wav", "audio/wav")
+    # 하루가 지나면 새로 발급 (기록된 발급 시각이 바뀜. 서명 자체는 실제 시계 기준이라 여기선 시각만 확인)
+    assert s._get_urls["stems/ab/x.wav"][1] == t[0]
+    assert "X-Amz-Expires=604800" in first  # 7일
+    assert first.startswith("https://abc123.r2.cloudflarestorage.com/stemboard-audio/stems/ab/x.wav?")
+
+
+def test_presigned_get_rejects_bad_key(r2):
+    with pytest.raises(ValueError):
+        r2.presigned_get("../x.wav", "audio/wav")

@@ -1,4 +1,5 @@
-import { stemAudioUrl, type Stem, type Track } from '../api'
+import { stemAudioUrl, stemAudioViaServerUrl, type Stem, type Track } from '../api'
+import { forgetLocal, localFile } from '../localStems'
 import { secondsToTicks } from '../timeline/time'
 import { BUTTERWORTH_Q_DB, activeEffects, compensationDelays } from './dsp'
 import { createEffectUnit, type EffectUnit } from './effects'
@@ -168,12 +169,9 @@ export class AudioEngine {
     let p = this.buffers.get(stemId)
     if (!p) {
       const ctx = this.context()
-      p = fetch(stemAudioUrl(stemId))
-        .then((res) => {
-          if (!res.ok) throw new Error(`스템 ${stemId} 오디오를 받지 못했습니다 (${res.status})`)
-          return res.arrayBuffer()
-        })
-        .then((data) => ctx.decodeAudioData(data))
+      // 이 브라우저에서 방금 올린 파일이면 다시 받지 않고 그대로 쓴다
+      const local = localFile(stemId)
+      p = (local ? local.arrayBuffer() : downloadStem(stemId)).then((data) => ctx.decodeAudioData(data))
       p.catch(() => this.buffers.delete(stemId)) // 실패하면 다음에 다시 시도
       this.buffers.set(stemId, p)
     }
@@ -182,7 +180,9 @@ export class AudioEngine {
 
   /** 지운 스템의 오디오를 메모리에서 뺀다 */
   forget(stemIds: Iterable<number>) {
-    for (const id of stemIds) this.buffers.delete(id)
+    const ids = [...stemIds]
+    for (const id of ids) this.buffers.delete(id)
+    forgetLocal(ids)
   }
 
   /** 미리 받아두기 (재생 버튼을 눌렀을 때 기다리지 않도록). 오디오 시계가 생긴 뒤에만 */
@@ -468,4 +468,26 @@ export class AudioEngine {
     this.envelope.parameters.get('attack')!.setValueAtTime(attackMs / 1000, this.ctx.currentTime)
     this.envelope.parameters.get('release')!.setValueAtTime(releaseMs / 1000, this.ctx.currentTime)
   }
+}
+
+/**
+ * 스템 오디오 받기: 배포 서버에선 R2에서 바로(빠르고 브라우저 캐시됨).
+ * R2에서 못 받으면(R2 CORS에 GET이 없는 등) 서버가 직접 보내는 주소로 다시 받는다.
+ */
+export async function downloadStem(stemId: number, fetchImpl: typeof fetch = fetch): Promise<ArrayBuffer> {
+  let direct: Response | null = null
+  try {
+    direct = await fetchImpl(stemAudioUrl(stemId))
+  } catch (err) {
+    console.warn(`스템 ${stemId}: R2에서 바로 받지 못해 서버를 거쳐 받습니다`, err)
+  }
+  if (direct?.ok) return direct.arrayBuffer()
+  // 로그인이 끊겼거나 스템이 지워진 경우는 다시 시도해도 같다
+  if (direct && (direct.status === 401 || direct.status === 404)) {
+    throw new Error(`스템 ${stemId} 오디오를 받지 못했습니다 (${direct.status})`)
+  }
+  if (direct) console.warn(`스템 ${stemId}: R2 응답 ${direct.status} → 서버를 거쳐 받습니다`)
+  const res = await fetchImpl(stemAudioViaServerUrl(stemId))
+  if (!res.ok) throw new Error(`스템 ${stemId} 오디오를 받지 못했습니다 (${res.status})`)
+  return res.arrayBuffer()
 }

@@ -598,6 +598,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           setUploading({ done: i, total: sorted.length, percent: p.phase === 'uploading' ? Math.round((p.fraction ?? 0) * 100) : undefined }),
         )
         update((p) => ({ ...p, stems: [...p.stems, stem] }))
+        engine.preload([stem])
         const track = await addTrack(file.name.replace(/\.[^.]+$/, '')) // 확장자 뺀 파일명을 트랙 이름으로
         await createClipAction(track.id, wholeClip(stem, tick))
       } catch (err) {
@@ -761,7 +762,10 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           projectId={project.id}
           stems={project.stems}
           plan={plan}
-          onUploaded={(stem) => update((p) => ({ ...p, stems: [...p.stems, stem] }))}
+          onUploaded={(stem) => {
+            update((p) => ({ ...p, stems: [...p.stems, stem] }))
+            engine.preload([stem]) // 방금 올린 파일을 미리 풀어 둔다 (다운로드 없음)
+          }}
           onPlace={(stem) => void placeStem(stem)}
           clipCounts={clipCounts}
           onDelete={(stem) => void deleteStemAction(stem)}

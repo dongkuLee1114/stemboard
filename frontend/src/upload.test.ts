@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, uploadStem, type UploadProgress } from './api'
+import { ApiError, fetchPeaks, uploadStem, type UploadProgress } from './api'
+import { downloadStem } from './audio/engine'
+import { forgetLocal, localFile, localPeaks } from './localStems'
 import fixtures from './wav.fixtures.json'
 
 const wavCase = fixtures.cases[0]
@@ -163,5 +165,69 @@ describe('uploadStem: 서버로 올리는 경우', () => {
     stubFetch({ '/stems/direct': () => ({ status: 200, body: { mode: 'server', url: null, headers: {} } }) })
     xhrReply = () => 'network-error'
     await expect(uploadStem(3, wavFile())).rejects.toThrow('서버에 연결하지 못해 업로드되지 않았습니다')
+  })
+})
+
+describe('방금 올린 스템은 다시 받지 않는다', () => {
+  it('올린 파일과 파형을 이 브라우저에 기억 → 파형 요청이 서버로 가지 않음', async () => {
+    stubFetch({
+      '/stems/direct': () => ({ status: 200, body: { mode: 'exists', url: null, headers: {} } }),
+      '/stems/direct/complete': () => ({ status: 201, body: { ...STEM, id: 501, created_at: 'x' } }),
+    })
+    const file = wavFile()
+    await uploadStem(3, file)
+    expect(localFile(501)).toBe(file)
+
+    const fetchSpy = vi.fn()
+    vi.stubGlobal('fetch', fetchSpy)
+    const peaks = await fetchPeaks({ id: 501, created_at: 'x' })
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(peaks.samplesPerPeak).toBe(256)
+    expect(Array.from(peaks.data)).toEqual(wavCase.peaks.map((p) => expect.closeTo(p, 1)) as unknown as number[])
+    forgetLocal([501])
+    expect(localFile(501)).toBeUndefined()
+  })
+
+  it('서버로 올린 경우(로컬 개발)도 기억한다', async () => {
+    stubFetch({ '/stems/direct': () => ({ status: 200, body: { mode: 'server', url: null, headers: {} } }) })
+    xhrReply = () => ({ status: 201, body: { ...STEM, id: 502 } })
+    const file = wavFile()
+    await uploadStem(3, file)
+    expect(localFile(502)).toBe(file)
+    expect(localPeaks(502)?.data.length).toBe(2 * Math.ceil(wavCase.frames / 256))
+    forgetLocal([502])
+  })
+})
+
+describe('downloadStem: R2에서 바로, 안 되면 서버로', () => {
+  const ok = (body: string) => new Response(body, { status: 200 })
+  const text = async (b: ArrayBuffer) => new TextDecoder().decode(b)
+
+  it('R2에서 바로 받기 (주소는 /audio → 서버가 R2로 넘김)', async () => {
+    const f = vi.fn(async () => ok('direct'))
+    expect(await text(await downloadStem(9, f as unknown as typeof fetch))).toBe('direct')
+    expect(f.mock.calls.map((c) => (c as unknown[])[0])).toEqual(['/api/stems/9/audio'])
+  })
+
+  it('R2 CORS가 막히면(연결 실패) 서버를 거쳐 다시 받는다', async () => {
+    const f = vi.fn(async (url: string) => {
+      if (url.endsWith('?via=server')) return ok('server')
+      throw new TypeError('Failed to fetch')
+    })
+    expect(await text(await downloadStem(9, f as unknown as typeof fetch))).toBe('server')
+    expect(f.mock.calls.map((c) => c[0])).toEqual(['/api/stems/9/audio', '/api/stems/9/audio?via=server'])
+  })
+
+  it('R2가 오류로 답해도(403 등) 서버를 거쳐 받는다', async () => {
+    const f = vi.fn(async (url: string) => (url.endsWith('?via=server') ? ok('server') : new Response('', { status: 403 })))
+    expect(await text(await downloadStem(9, f as unknown as typeof fetch))).toBe('server')
+  })
+
+  it('로그인이 끊겼거나(401) 스템이 없으면(404) 다시 시도하지 않는다', async () => {
+    for (const status of [401, 404]) {
+      const f = vi.fn(async () => new Response('', { status }))
+      await expect(downloadStem(9, f as unknown as typeof fetch)).rejects.toThrow(`(${status})`)
+      expect(f).toHaveBeenCalledTimes(1)
+    }
   })
 })

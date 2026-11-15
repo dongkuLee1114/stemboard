@@ -72,7 +72,7 @@ def test_full_direct_upload(r2_client, r2, proj):
     assert stem["size_bytes"] == len(data) and stem["bpm"] == 128 and stem["duration_sec"] == 0.5
 
     # 서버를 통해 들을 수 있고, 파형은 브라우저가 보낸 그대로
-    assert r2_client.get(f"/api/stems/{stem['id']}/audio").content == data
+    assert r2_client.get(f"/api/stems/{stem['id']}/audio?via=server").content == data
     assert r2_client.get(f"/api/stems/{stem['id']}/peaks").content == base64.b64decode(peaks)
     assert [k.split("/")[0] for k in keys(r2)] == ["peaks", "stems"]
 
@@ -178,3 +178,56 @@ def test_direct_upload_needs_login(real_client, db):
     db.flush()
     res = real_client.post(f"/api/projects/{project.id}/stems/direct", json=declared(wav_bytes()))
     assert res.status_code == 401 and res.json()["code"] == "login_required"
+
+
+# ---------- 오디오: R2에서 바로 받기 ----------
+
+
+def test_audio_redirects_to_r2_and_is_cacheable(r2_client, r2, proj):
+    data = wav_bytes(seconds=0.3, value=0.4)
+    body = declared(data)
+    put(start(r2_client, proj["id"], body).json(), data)
+    stem = complete(r2_client, proj["id"], body).json()
+
+    res = r2_client.get(f"/api/stems/{stem['id']}/audio", follow_redirects=False)
+    assert res.status_code == 307
+    assert res.headers["cache-control"] == "private, max-age=86400"
+    url = res.headers["location"]
+    assert "X-Amz-Signature" in url or "Signature" in url
+    # 두 번째 요청도 같은 주소 → 브라우저 캐시가 그대로 맞는다
+    again = r2_client.get(f"/api/stems/{stem['id']}/audio", follow_redirects=False)
+    assert again.headers["location"] == url
+    got = requests.get(url)
+    assert got.content == data and got.headers["Cache-Control"].endswith("immutable")
+
+
+def test_audio_via_server_still_streams(r2_client, r2, proj):
+    data = wav_bytes(seconds=0.2)
+    body = declared(data)
+    put(start(r2_client, proj["id"], body).json(), data)
+    stem = complete(r2_client, proj["id"], body).json()
+    res = r2_client.get(f"/api/stems/{stem['id']}/audio?via=server")
+    assert res.status_code == 200 and res.content == data
+
+
+def test_local_storage_audio_not_redirected(client, project):
+    from tests.test_stems_api import upload
+
+    data = wav_bytes()
+    stem = upload(client, project["id"], data).json()
+    res = client.get(f"/api/stems/{stem['id']}/audio", follow_redirects=False)
+    assert res.status_code == 200 and res.content == data
+
+
+def test_audio_redirect_needs_login(real_client, db):
+    from app.models import Project, Stem
+
+    p = Project(name="P")
+    db.add(p)
+    db.flush()
+    stem = Stem(project_id=p.id, sha256="a" * 64, storage_key="stems/aa/" + "a" * 64 + ".wav", original_filename="x.wav",
+                size_bytes=100, sample_rate=44100, channels=2, frames=10, subtype="PCM_16")
+    db.add(stem)
+    db.flush()
+    res = real_client.get(f"/api/stems/{stem.id}/audio", follow_redirects=False)
+    assert res.status_code == 401

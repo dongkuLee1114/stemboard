@@ -1,4 +1,5 @@
-import { analyzeWav, type WavAnalysis } from './wav'
+import { localPeaks, rememberUpload } from './localStems'
+import { analyzeWav, SAMPLES_PER_PEAK, type WavAnalysis } from './wav'
 
 export type Plan = 'free' | 'pro'
 
@@ -347,6 +348,7 @@ export async function uploadStem(
     // 브라우저가 못 읽는 파일 → 서버가 정확한 이유(WAV 아님 등)를 알려주게 예전 방식으로
     return uploadViaServer(projectId, file, onProgress)
   }
+  const localPeakData: Peaks = { samplesPerPeak: SAMPLES_PER_PEAK, data: analysis.peakData }
   const { info } = analysis
   const body = {
     filename: file.name,
@@ -359,7 +361,7 @@ export async function uploadStem(
   }
   const base = `/api/projects/${projectId}/stems/direct`
   const ticket = await request<DirectUploadTicket>(base, { method: 'POST', ...json(body) })
-  if (ticket.mode === 'server') return uploadViaServer(projectId, file, onProgress)
+  if (ticket.mode === 'server') return uploadViaServer(projectId, file, onProgress, localPeakData)
 
   if (ticket.mode === 'upload' && ticket.url) {
     onProgress?.({ phase: 'uploading', fraction: 0 })
@@ -368,11 +370,13 @@ export async function uploadStem(
     } catch (err) {
       // 저장소 설정(CORS 등) 문제로 직접 못 올리면, 느리더라도 서버를 거쳐 올린다
       console.warn('R2 직접 업로드 실패 → 서버를 거쳐 올립니다:', err)
-      return uploadViaServer(projectId, file, onProgress)
+      return uploadViaServer(projectId, file, onProgress, localPeakData)
     }
   }
   onProgress?.({ phase: 'saving' })
-  return request<Stem>(`${base}/complete`, { method: 'POST', ...json({ ...body, peaks: analysis.peaks }) })
+  const stem = await request<Stem>(`${base}/complete`, { method: 'POST', ...json({ ...body, peaks: analysis.peaks }) })
+  rememberUpload(stem.id, file, localPeakData) // 배치·재생할 때 다시 받지 않게
+  return stem
 }
 
 /** 예전 방식: 파일을 서버로 보낸다 (서버가 확인·파형 계산·저장) */
@@ -380,6 +384,7 @@ async function uploadViaServer(
   projectId: number,
   file: File,
   onProgress?: (p: UploadProgress) => void,
+  localPeakData?: Peaks,
 ): Promise<Stem> {
   const form = new FormData()
   form.append('file', file)
@@ -397,7 +402,9 @@ async function uploadViaServer(
   } catch {
     throw new ApiError(0, '서버에 연결하지 못해 업로드되지 않았습니다. 잠시 후 다시 시도해주세요')
   }
-  return parseResponse<Stem>(res)
+  const stem = await parseResponse<Stem>(res)
+  rememberUpload(stem.id, file, localPeakData)
+  return stem
 }
 
 /**
@@ -433,7 +440,11 @@ function sendWithProgress(
   })
 }
 
+/** 스템 오디오. 배포 서버에선 R2에서 바로 받는 주소로 넘어간다(브라우저 캐시됨) */
 export const stemAudioUrl = (id: number) => `/api/stems/${id}/audio`
+
+/** R2에서 바로 못 받을 때(R2 CORS 미설정 등) 서버가 직접 보내는 주소 */
+export const stemAudioViaServerUrl = (id: number) => `/api/stems/${id}/audio?via=server`
 
 /** 스템 삭제. 이 스템을 쓰는 클립도 함께 지워진다 */
 export const deleteStem = (stemId: number) => request<void>(`/api/stems/${stemId}`, { method: 'DELETE' })
@@ -460,6 +471,8 @@ export interface Peaks {
  * 브라우저에 남은 예전 스템의 데이터가 섞이지 않게 한다.
  */
 export async function fetchPeaks(stem: Pick<Stem, 'id' | 'created_at'>): Promise<Peaks> {
+  const local = localPeaks(stem.id) // 이 브라우저에서 방금 올린 스템이면 이미 계산해 둔 것
+  if (local) return local
   const version = encodeURIComponent(stem.created_at)
   const res = await fetch(`/api/stems/${stem.id}/peaks?v=${version}`)
   if (!res.ok) throw new ApiError(res.status, await errorMessage(res))

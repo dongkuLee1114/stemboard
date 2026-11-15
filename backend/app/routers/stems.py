@@ -5,7 +5,7 @@ import math
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 import logging
 
 from sqlalchemy import delete, exists, func, select
@@ -161,12 +161,12 @@ def complete_direct_upload(
         raise HTTPException(status.HTTP_409_CONFLICT, "이 서버는 직접 업로드를 쓰지 않아요")
 
     key = stem_key(body.sha256)
-    size = storage.size(key)
-    if size is None:
+    found = storage.read_head(key, 12)  # 크기와 WAV 헤더를 한 번에 (R2 왕복 1번)
+    if found is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "업로드가 끝나지 않았어요. 다시 시도해주세요")
+    head, size = found
     if size != body.size_bytes:
         raise HTTPException(422, "올라간 파일 크기가 맞지 않아요. 다시 시도해주세요")
-    head = storage.read_head(key, 12)
     if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
         remove_unused_files({body.sha256}, db, storage)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "WAV 파일만 업로드할 수 있습니다")
@@ -244,13 +244,20 @@ def iter_chunks(file, chunk_size: int = 1024 * 1024):
             yield chunk
 
 
+# R2에서 바로 받도록 보내는 응답(307)은 하루 동안 브라우저가 기억해도 된다 (다운로드 주소는 7일 유효)
+REDIRECT_CACHE = "private, max-age=86400"
+
+
 @router.get("/stems/{stem_id}/audio")
 def read_stem_audio(
     stem_id: int,
     request: Request,
+    via: str | None = None,
     db: Session = Depends(get_db),
     storage: Storage = Depends(get_storage),
 ):
+    """스템 오디오. R2면 R2에서 바로 받는 주소로 보낸다(빠르고 브라우저에 캐시됨).
+    via=server면 예전처럼 서버가 직접 보낸다 (R2 CORS 설정이 안 됐을 때 브라우저가 다시 요청)."""
     stem = get_stem_or_404(stem_id, db)
     key, size = stem.storage_key, stem.size_bytes
     etag = content_etag("audio", stem.sha256)
@@ -258,6 +265,13 @@ def read_stem_audio(
     # 전송은 오래 걸릴 수 있다 (브라우저가 재생 중 연결을 붙잡고 있는 경우 등).
     # 그동안 DB 트랜잭션이 열려 있으면 stems 테이블이 잠겨 마이그레이션이 멈추므로, 먼저 닫는다.
     db.close()
+
+    if isinstance(storage, DirectUploads) and via != "server":
+        return RedirectResponse(
+            storage.presigned_get(key, WAV_CONTENT_TYPE),
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+            headers={"Cache-Control": REDIRECT_CACHE},
+        )
 
     headers = {"ETag": etag, "Cache-Control": REVALIDATE}
     if not_modified(request, etag):

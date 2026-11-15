@@ -1,6 +1,7 @@
 import hashlib
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, runtime_checkable
 
@@ -24,8 +25,9 @@ class DirectUploads(Protocol):
     """
 
     def presigned_put(self, key: str, content_type: str, expires: int = 3600) -> str: ...
+    def presigned_get(self, key: str, content_type: str) -> str: ...
     def size(self, key: str) -> int | None: ...
-    def read_head(self, key: str, length: int) -> bytes: ...
+    def read_head(self, key: str, length: int) -> tuple[bytes, int] | None: ...
 
 
 class LocalStorage:
@@ -79,9 +81,16 @@ class R2Storage:
     client는 boto3 S3 클라이언트 (테스트에서는 가짜 S3를 넣는다).
     """
 
-    def __init__(self, client: Any, bucket: str) -> None:
+    # 다운로드 주소는 최대 7일(서명 방식의 한계) 유효. 하루 동안은 같은 주소를 다시 준다
+    # → 주소가 같아야 브라우저 캐시가 그대로 쓰인다 (주소가 바뀌면 캐시도 새로 받음)
+    GET_URL_EXPIRES = 7 * 24 * 3600
+    GET_URL_REUSE = 24 * 3600
+
+    def __init__(self, client: Any, bucket: str, clock=time.time) -> None:
         self.client = client
         self.bucket = bucket
+        self.clock = clock
+        self._get_urls: dict[str, tuple[str, float]] = {}
 
     @classmethod
     def connect(
@@ -159,6 +168,29 @@ class R2Storage:
             ExpiresIn=expires,
         )
 
+    def presigned_get(self, key: str, content_type: str) -> str:
+        """브라우저가 R2에서 바로 받는 주소 (서버를 거치지 않음).
+
+        파일 키가 내용의 해시라서 같은 키의 내용은 절대 바뀌지 않는다 → 브라우저가 영구 캐시해도 안전.
+        """
+        self._check(key)
+        now = self.clock()
+        cached = self._get_urls.get(key)
+        if cached and now - cached[1] < self.GET_URL_REUSE:
+            return cached[0]
+        url = self.client.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": self.bucket,
+                "Key": key,
+                "ResponseContentType": content_type,
+                "ResponseCacheControl": "private, max-age=31536000, immutable",
+            },
+            ExpiresIn=self.GET_URL_EXPIRES,
+        )
+        self._get_urls[key] = (url, now)
+        return url
+
     def size(self, key: str) -> int | None:
         """저장된 파일 크기 (없으면 None)"""
         from botocore.exceptions import ClientError
@@ -171,11 +203,21 @@ class R2Storage:
             raise
         return int(res["ContentLength"])
 
-    def read_head(self, key: str, length: int) -> bytes:
-        """파일 앞부분만 받는다 (WAV 헤더 확인용. 전체를 받지 않아서 빠름)"""
-        res = self.client.get_object(Bucket=self.bucket, Key=self._check(key), Range=f"bytes=0-{length - 1}")
+    def read_head(self, key: str, length: int) -> tuple[bytes, int] | None:
+        """파일 앞부분과 전체 크기를 한 번에 (WAV 헤더 확인용. 전체를 받지 않아서 빠름). 없으면 None"""
+        from botocore.exceptions import ClientError
+
+        try:
+            res = self.client.get_object(Bucket=self.bucket, Key=self._check(key), Range=f"bytes=0-{length - 1}")
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return None
+            raise
         with res["Body"] as body:
-            return body.read()
+            head = body.read()
+        # Content-Range: bytes 0-11/123456 → 전체 크기 123456
+        total = int(res["ContentRange"].rsplit("/", 1)[1]) if res.get("ContentRange") else int(res["ContentLength"])
+        return head, total
 
 
 def open_seekable(storage: Storage, key: str) -> BinaryIO:
