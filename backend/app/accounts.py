@@ -4,6 +4,7 @@
     python -m app.accounts create pro pro --plan pro --name "Pro 체험"
     python -m app.accounts list
     python -m app.accounts delete free
+    python -m app.accounts claim pro      # 주인이 없는 예전 프로젝트(로그인 기능 전에 만든 것)를 pro에게
 
 배포 DB(Neon)에 만들 때는 같은 창에서 DATABASE_URL만 잠깐 Neon 주소로 바꿔서 실행한다.
 같은 아이디로 다시 create하면 비밀번호·플랜·이름을 새 값으로 바꾼다.
@@ -12,12 +13,12 @@
 import argparse
 import sys
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.auth import hash_password
 from app.db import engine
-from app.models import LoginSession, User
+from app.models import LoginSession, Project, User
 
 
 def upsert_user(db: Session, username: str, password: str, plan: str, name: str | None, language: str) -> tuple[User, bool]:
@@ -38,6 +39,13 @@ def upsert_user(db: Session, username: str, password: str, plan: str, name: str 
     return user, created
 
 
+def claim_orphans(db: Session, user: User) -> int:
+    """주인이 없는 프로젝트(로그인 기능 전에 만든 것)를 이 계정의 것으로"""
+    result = db.execute(update(Project).where(Project.owner_id.is_(None)).values(owner_id=user.id))
+    db.commit()
+    return result.rowcount
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.accounts", description="Stemboard 계정 관리")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -50,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list", help="계정 목록")
     d = sub.add_parser("delete", help="계정 지우기")
     d.add_argument("username")
+    c2 = sub.add_parser("claim", help="주인 없는 예전 프로젝트를 이 계정의 것으로")
+    c2.add_argument("username")
     args = parser.parse_args(argv)
 
     with Session(engine) as db:
@@ -70,6 +80,12 @@ def main(argv: list[str] | None = None) -> int:
             db.delete(user)
             db.commit()
             print(f"지움: {user.username}")
+        elif args.cmd == "claim":
+            user = db.scalar(select(User).where(User.username == args.username.strip().lower()))
+            if user is None:
+                print(f"없는 계정: {args.username}")
+                return 1
+            print(f"{claim_orphans(db, user)}개 프로젝트를 {user.username}의 것으로 지정했습니다")
     return 0
 
 

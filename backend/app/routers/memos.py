@@ -17,6 +17,7 @@ def get_memo_or_404(memo_id: int, db: Session) -> Memo:
     memo = db.get(Memo, memo_id)
     if memo is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "메모를 찾을 수 없습니다")
+    get_project_or_404(memo.project_id, db)  # 볼 수 있는 프로젝트의 메모인지
     return memo
 
 

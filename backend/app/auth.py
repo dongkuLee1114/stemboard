@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import LoginSession, User
+from app.permissions import bind_user
 
 COOKIE = "stemboard_session"
 SESSION_DAYS = 30
@@ -61,6 +62,7 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     user = find_user(request, db)
     if user is None:
         raise LoginRequired()
+    bind_user(db, user)  # 이 요청에서 프로젝트 권한을 확인할 때 쓴다
     return user
 
 

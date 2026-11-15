@@ -176,7 +176,7 @@ def test_direct_upload_needs_login(real_client, db):
     project = Project(name="P")
     db.add(project)
     db.flush()
-    res = real_client.post(f"/api/projects/{project.id}/stems/direct", json=declared(wav_bytes()))
+    res = real_client.post(f"/api/projects/{project.id}/stems/direct", json=declared(wav_bytes()))  # 로그인 안 함
     assert res.status_code == 401 and res.json()["code"] == "login_required"
 
 

@@ -280,6 +280,9 @@ export const getProject = (id: number) => request<ProjectDetail>(`/api/projects/
 export interface ProjectSummary {
   id: number
   name: string
+  /** owner: 내가 만든 프로젝트 / member: 공유 링크로 들어온 프로젝트 */
+  role: 'owner' | 'member'
+  owner_name: string | null
   bpm: number
   stem_count: number
   track_count: number
@@ -290,7 +293,19 @@ export interface ProjectSummary {
 
 export const listProjects = () => request<ProjectSummary[]>('/api/projects')
 
+/** 프로젝트 지우기 (만든 사람만) */
 export const deleteProject = (id: number) => request<void>(`/api/projects/${id}`, { method: 'DELETE' })
+
+/** 공유 링크의 키 (없으면 서버가 만든다) */
+export const shareProject = (id: number) =>
+  request<{ project_id: number; token: string }>(`/api/projects/${id}/share`, { method: 'POST' })
+
+/** 공유 링크로 들어오기 → 이 계정이 공동 작업자가 된다 */
+export const joinProject = (token: string) =>
+  request<Project>('/api/projects/join', { method: 'POST', ...json({ token }) })
+
+/** 공유받은 프로젝트를 내 목록에서 빼기 */
+export const leaveProject = (id: number) => request<void>(`/api/projects/${id}/membership`, { method: 'DELETE' })
 
 export type ProjectPatch = Partial<
   Pick<

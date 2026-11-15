@@ -1,19 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { createProject, deleteProject, listProjects, type ProjectSummary } from '../api'
+import { createProject, deleteProject, leaveProject, listProjects, type ProjectSummary } from '../api'
 import { goToPicker, goToProject } from '../currentProject'
 import { TrashIcon } from './icons'
 
 interface Props {
   /** 작업 화면에서 열었을 때 지금 프로젝트 (목록에서 표시) */
   currentId?: number
-  /** 주소의 프로젝트가 없었을 때 그 번호 (안내 문구) */
-  notFoundId?: number
+  /** 위쪽 안내 (주소의 프로젝트를 열 수 없었을 때 등) */
+  notice?: string
   /** 있으면 닫기 버튼을 보여준다 (작업 화면 위에 띄웠을 때) */
   onClose?: () => void
 }
 
-/** 프로젝트 고르기: 목록 · 새로 만들기 · 지우기 */
-export function ProjectPicker({ currentId, notFoundId, onClose }: Props) {
+/** 프로젝트 고르기: 내 프로젝트 · 공유받은 프로젝트 · 새로 만들기 · 지우기(내 것) / 목록에서 빼기(공유받은 것) */
+export function ProjectPicker({ currentId, notice, onClose }: Props) {
   const [projects, setProjects] = useState<ProjectSummary[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [name, setName] = useState('')
@@ -58,12 +58,20 @@ export function ProjectPicker({ currentId, notFoundId, onClose }: Props) {
     }
     setConfirmId(null)
     try {
-      await deleteProject(p.id)
+      await (p.role === 'owner' ? deleteProject(p.id) : leaveProject(p.id))
       if (p.id === currentId) return goToPicker()
       setProjects((list) => list?.filter((x) => x.id !== p.id) ?? null)
     } catch (err) {
       setError(err instanceof Error ? err.message : '지우지 못했어요')
     }
+  }
+
+  const rowProps = {
+    currentId,
+    confirmId,
+    onOpen: (p: ProjectSummary) => (p.id === currentId ? onClose?.() : goToProject(p.id)),
+    onRemove: (p: ProjectSummary) => void remove(p),
+    onCancel: () => setConfirmId(null),
   }
 
   return (
@@ -78,9 +86,9 @@ export function ProjectPicker({ currentId, notFoundId, onClose }: Props) {
           )}
         </header>
 
-        {notFoundId !== undefined && (
+        {notice && (
           <p className="picker-notice" role="alert">
-            프로젝트 #{notFoundId}를 찾을 수 없어요. 지워졌거나 주소가 틀렸을 수 있어요.
+            {notice}
           </p>
         )}
 
@@ -103,40 +111,78 @@ export function ProjectPicker({ currentId, notFoundId, onClose }: Props) {
           </p>
         )}
 
-        <ul className="picker-list" aria-label="프로젝트 목록">
-          {projects === null && !error && <li className="picker-empty">불러오는 중…</li>}
-          {projects?.length === 0 && <li className="picker-empty">아직 프로젝트가 없어요. 위에서 새로 만들어보세요</li>}
-          {projects?.map((p) => (
+        <div className="picker-list">
+          {projects === null && !error && <p className="picker-empty">불러오는 중…</p>}
+          {projects !== null && (
+            <>
+              <ProjectGroup
+                title="내 프로젝트"
+                empty="아직 프로젝트가 없어요. 위에서 새로 만들어보세요"
+                items={projects.filter((p) => p.role === 'owner')}
+                {...rowProps}
+              />
+              {projects.some((p) => p.role === 'member') && (
+                <ProjectGroup title="공유받은 프로젝트" items={projects.filter((p) => p.role === 'member')} {...rowProps} />
+              )}
+            </>
+          )}
+        </div>
+      </section>
+    </div>
+  )
+}
+
+interface GroupProps {
+  title: string
+  empty?: string
+  items: ProjectSummary[]
+  currentId?: number
+  confirmId: number | null
+  onOpen: (p: ProjectSummary) => void
+  onRemove: (p: ProjectSummary) => void
+  onCancel: () => void
+}
+
+function ProjectGroup({ title, empty, items, currentId, confirmId, onOpen, onRemove, onCancel }: GroupProps) {
+  return (
+    <section className="picker-group" aria-label={title}>
+      <h2>{title}</h2>
+      <ul>
+        {items.length === 0 && empty && <li className="picker-empty">{empty}</li>}
+        {items.map((p) => {
+          const mine = p.role === 'owner'
+          return (
             <li key={p.id} className={`picker-item ${p.id === currentId ? 'current' : ''}`} data-project-id={p.id}>
-              <button className="picker-open" onClick={() => (p.id === currentId ? onClose?.() : goToProject(p.id))}>
+              <button className="picker-open" onClick={() => onOpen(p)}>
                 <span className="picker-name">{p.name}</span>
                 <span className="picker-meta">
+                  {!mine && p.owner_name && `${p.owner_name}님의 프로젝트 · `}
                   {summaryText(p)} · {formatDate(p.created_at)}
                   {p.id === currentId && ' · 지금 열린 프로젝트'}
                 </span>
               </button>
               {confirmId === p.id ? (
                 <span className="picker-confirm">
-                  <button className="danger" onClick={() => void remove(p)}>
-                    삭제
+                  <button className="danger" onClick={() => onRemove(p)}>
+                    {mine ? '삭제' : '빼기'}
                   </button>
-                  <button onClick={() => setConfirmId(null)}>취소</button>
+                  <button onClick={onCancel}>취소</button>
                 </span>
               ) : (
                 <button
                   className="icon-button picker-delete"
-                  onClick={() => void remove(p)}
-                  aria-label={`${p.name} 삭제`}
-                  title="프로젝트 삭제 (스템·트랙·메모 모두)"
+                  onClick={() => onRemove(p)}
+                  aria-label={mine ? `${p.name} 삭제` : `${p.name} 목록에서 빼기`}
+                  title={mine ? '프로젝트 삭제 (스템·트랙·메모 모두)' : '내 목록에서 빼기 (프로젝트는 그대로, 링크로 다시 들어올 수 있어요)'}
                 >
-                  <TrashIcon />
+                  {mine ? <TrashIcon /> : <span aria-hidden>✕</span>}
                 </button>
               )}
             </li>
-          ))}
-        </ul>
-      </section>
-    </div>
+          )
+        })}
+      </ul>
+    </section>
   )
 }
 

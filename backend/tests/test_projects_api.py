@@ -71,7 +71,8 @@ def test_list_projects_newest_first_with_counts(client):
     row = next(r for r in rows if r["id"] == new["id"])
     assert row["name"] == "New" and row["bpm"] == 140
     assert (row["stem_count"], row["track_count"], row["memo_count"]) == (2, 1, 1)
-    assert set(row) == {"id", "name", "bpm", "stem_count", "track_count", "memo_count", "created_at", "updated_at"}
+    assert set(row) == {"id", "name", "role", "owner_name", "bpm", "stem_count", "track_count", "memo_count", "created_at", "updated_at"}
+    assert row["role"] == "owner" and row["owner_name"] == "Tester"
     empty = next(r for r in rows if r["id"] == old["id"])
     assert (empty["stem_count"], empty["track_count"], empty["memo_count"]) == (0, 0, 0)
 

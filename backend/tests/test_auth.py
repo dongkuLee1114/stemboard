@@ -23,8 +23,10 @@ def accounts(db):
 
 
 @pytest.fixture
-def proj(db):
-    p = Project(name="Demo")
+def proj(db, accounts):
+    """pro 계정의 프로젝트"""
+    pro = db.scalar(select(User).where(User.username == "pro"))
+    p = Project(name="Demo", owner_id=pro.id)
     db.add(p)
     db.flush()
     return p
@@ -156,9 +158,10 @@ def add_eq(c, track_id, headers=None):
     return c.post(f"/api/tracks/{track_id}/effects", json={"type": "eq"}, headers=headers or {})
 
 
-def test_free_account_cannot_use_pro_even_with_header(real_client, accounts, proj):
+def test_free_account_cannot_use_pro_even_with_header(real_client, accounts):
     login(real_client, "free", "free")
-    track = real_client.post(f"/api/projects/{proj.id}/tracks", json={}).json()
+    mine = real_client.post("/api/projects", json={"name": "Free 프로젝트"}).json()
+    track = real_client.post(f"/api/projects/{mine['id']}/tracks", json={}).json()
     assert add_eq(real_client, track["id"]).status_code == 403
     # 예전처럼 X-Plan: pro 헤더를 보내도 통하지 않는다
     assert add_eq(real_client, track["id"], {"X-Plan": "pro"}).status_code == 403

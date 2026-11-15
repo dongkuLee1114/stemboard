@@ -40,8 +40,8 @@ export function AuthGate({ children }: { children: ReactNode }) {
           try {
             await logout()
           } finally {
-            // 새로 시작해서 재생·오디오·화면 상태를 깨끗하게 (주소는 그대로 → 다시 로그인하면 같은 프로젝트)
-            window.location.reload()
+            // 처음 화면으로 새로 시작 (재생·오디오 상태를 깨끗하게). 다음 로그인은 프로젝트 목록부터
+            window.location.assign('/')
           }
         },
       },

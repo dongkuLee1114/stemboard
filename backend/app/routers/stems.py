@@ -189,6 +189,7 @@ def get_stem_or_404(stem_id: int, db: Session) -> Stem:
     stem = db.get(Stem, stem_id)
     if stem is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "스템을 찾을 수 없습니다")
+    get_project_or_404(stem.project_id, db)  # 볼 수 있는 프로젝트의 스템인지
     return stem
 
 

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type
 import {
   addEffect,
   ApiError,
+  joinProject,
+  shareProject,
   clipBatch,
   createClip,
   createMemo,
@@ -46,7 +48,7 @@ import { Playlist } from './components/Playlist'
 import { StemBrowser } from './components/StemBrowser'
 import { Transport } from './components/Transport'
 import { useAuth } from './auth'
-import { loadProjectId, markOpened, saveProjectId, startingProject } from './currentProject'
+import { markOpened, shareUrl, startingProject } from './currentProject'
 import { clipCountsByStem, withoutStems } from './stems'
 import { openTodoCount, type TargetSetting } from './memos'
 import { clipEndTick, snapUp } from './timeline/edit'
@@ -58,38 +60,50 @@ import './App.css'
 type Start =
   | { kind: 'loading' }
   | { kind: 'ready'; project: ProjectDetail }
-  | { kind: 'pick'; notFoundId?: number }
+  | { kind: 'pick'; notice?: string }
   | { kind: 'error'; message: string }
 
 /**
- * 어떤 프로젝트를 열지 정하고(주소 /p/12 → 이 브라우저에서 마지막으로 연 것 → 목록), 불러온 뒤 작업 화면을 보여준다
+ * 어떤 프로젝트를 열지 정하고(주소 /p/12 또는 공유 링크 → 그 프로젝트, 아니면 목록), 불러온 뒤 작업 화면을 보여준다
  */
 function App() {
   const [start, setStart] = useState<Start>(() =>
-    startingProject(window.location.pathname, loadProjectId()).kind === 'pick' ? { kind: 'pick' } : { kind: 'loading' },
+    startingProject(window.location.pathname, window.location.search).kind === 'pick' ? { kind: 'pick' } : { kind: 'loading' },
   )
 
   useEffect(() => {
-    const choice = startingProject(window.location.pathname, loadProjectId())
+    const choice = startingProject(window.location.pathname, window.location.search)
     if (choice.kind !== 'open') return
     let cancelled = false
-    getProject(choice.id)
-      .then((project) => {
+    const toPicker = (notice: string) => {
+      window.history.replaceState(null, '', '/')
+      setStart({ kind: 'pick', notice })
+    }
+    ;(async () => {
+      try {
+        // 공유 링크: 먼저 공동 작업자로 등록 (이미 들어와 있거나 내 프로젝트면 그대로)
+        if (choice.shareToken) {
+          try {
+            await joinProject(choice.shareToken)
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 404) return toPicker('공유 링크가 맞지 않거나 더 이상 쓸 수 없어요.')
+            throw err
+          }
+        }
+        const project = await getProject(choice.id)
         if (cancelled) return
         markOpened(project.id)
         setStart({ kind: 'ready', project })
-      })
-      .catch((err) => {
+      } catch (err) {
         if (cancelled) return
         if (err instanceof ApiError && err.status === 404) {
-          // 지워진 프로젝트: 주소로 들어왔으면 안내하고, 기억만 해 둔 거면 조용히 목록으로
-          saveProjectId(null)
-          window.history.replaceState(null, '', '/')
-          setStart({ kind: 'pick', notFoundId: choice.from === 'url' ? choice.id : undefined })
+          // 없는 프로젝트 또는 다른 계정의 프로젝트 (서버는 둘을 구분해서 알려주지 않는다)
+          toPicker(`프로젝트 #${choice.id}를 열 수 없어요. 지워졌거나, 다른 계정의 프로젝트라면 공유 링크로 들어와야 해요.`)
         } else {
           setStart({ kind: 'error', message: err instanceof Error ? err.message : '프로젝트를 불러오지 못했습니다' })
         }
-      })
+      }
+    })()
     return () => {
       cancelled = true
     }
@@ -109,7 +123,7 @@ function App() {
     case 'error':
       return <main className="center">서버에 연결할 수 없습니다: {start.message}</main>
     case 'pick':
-      return <ProjectPicker notFoundId={start.notFoundId} />
+      return <ProjectPicker notice={start.notice} />
     case 'ready':
       return <Workspace project={start.project} setProject={setProject} />
   }
@@ -145,10 +159,17 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   const [pickerOpen, setPickerOpen] = useState(false)
 
   async function copyLink() {
-    const url = `${window.location.origin}/p/${project.id}`
+    let url: string
+    try {
+      const { token } = await shareProject(project.id)
+      url = shareUrl(window.location.origin, project.id, token)
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : '공유 링크를 만들지 못했어요')
+      return
+    }
     try {
       await navigator.clipboard.writeText(url)
-      setToast('링크를 복사했어요. 다른 기기나 팀원에게 보내면 이 프로젝트가 열려요')
+      setToast('공유 링크를 복사했어요. 이 링크로 들어온 계정은 이 프로젝트를 함께 작업할 수 있어요')
     } catch {
       setToast(`이 주소를 복사해서 보내주세요: ${url}`)
     }
@@ -699,7 +720,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
             ▾
           </span>
         </button>
-        <button className="share-link" onClick={() => void copyLink()} title="이 프로젝트 주소 복사 (다른 기기·팀원에게 보내기)">
+        <button className="share-link" onClick={() => void copyLink()} title="공유 링크 복사 (이 링크로 들어온 계정은 함께 작업할 수 있어요)">
           링크 복사
         </button>
         {/* key: 서버 값이 바뀌면(되돌리기 등) 입력칸도 새 값으로 다시 시작 */}

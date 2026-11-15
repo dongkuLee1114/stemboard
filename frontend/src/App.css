@@ -1995,11 +1995,8 @@
 }
 
 .picker-list {
-  margin: 14px 0 0;
-  padding: 0;
+  margin: 4px 0 0;
   overflow-y: auto;
-  list-style: none;
-  border-top: 1px solid var(--border);
 }
 
 .picker-item {
@@ -2217,4 +2214,20 @@
 .logout:hover {
   color: var(--text-h);
   border-color: var(--accent-border);
+}
+
+.picker-group h2 {
+  margin: 14px 0 0;
+  padding: 0 6px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.04em;
+  border-bottom: 1px solid var(--border);
+}
+
+.picker-group ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }

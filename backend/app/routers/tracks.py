@@ -43,6 +43,7 @@ def get_track_or_404(track_id: int, db: Session) -> Track:
     track = db.get(Track, track_id)
     if track is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "트랙을 찾을 수 없습니다")
+    get_project_or_404(track.project_id, db)  # 볼 수 있는 프로젝트의 트랙인지
     return track
 
 
@@ -117,6 +118,7 @@ def get_clip_or_404(clip_id: int, db: Session) -> Clip:
     clip = db.get(Clip, clip_id)
     if clip is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "클립을 찾을 수 없습니다")
+    get_project_or_404(clip.track.project_id, db)
     return clip
 
 

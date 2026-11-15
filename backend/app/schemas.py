@@ -392,12 +392,26 @@ class ProjectSummary(BaseModel):
 
     id: int
     name: str
+    # owner: 내가 만든 프로젝트 / member: 공유 링크로 들어온 프로젝트
+    role: Literal["owner", "member"]
+    owner_name: str | None
     bpm: float
     stem_count: int
     track_count: int
     memo_count: int
     created_at: datetime
     updated_at: datetime
+
+
+class ShareLink(BaseModel):
+    """공유 링크에 붙는 키 (/p/{project_id}?share={token})"""
+
+    project_id: int
+    token: str
+
+
+class JoinRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=64)
 
 
 class ProjectDetail(ProjectOut):

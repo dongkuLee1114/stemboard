@@ -64,6 +64,12 @@ class Project(Base):
     rm_attack_ms: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     rm_release_ms: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
 
+    # 만든 계정. 다른 계정은 공유 링크로 들어와야(project_members) 볼 수 있다
+    # (로그인 기능 전에 만든 프로젝트는 비어 있음 → python -m app.accounts claim 으로 주인 지정)
+    owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True, default=None)
+    # 링크 공유 키 (처음 '링크 복사'를 누를 때 만든다. 추측할 수 없는 무작위 문자열)
+    share_token: Mapped[str | None] = mapped_column(String(64), unique=True, default=None)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -296,3 +302,14 @@ class LoginSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
     user: Mapped[User] = relationship()
+
+
+class ProjectMember(Base):
+    """공유 링크로 들어온 계정 (주인이 아닌 공동 작업자). 한 번 들어오면 그 사람 목록에 남는다"""
+
+    __tablename__ = "project_members"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True)
+    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+

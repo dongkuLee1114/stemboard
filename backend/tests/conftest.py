@@ -10,7 +10,7 @@ os.environ["DATABASE_URL"] = os.environ.get(
 from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
-from fastapi import Header  # noqa: E402
+from fastapi import Depends, Header  # noqa: E402
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
@@ -49,12 +49,28 @@ def storage(tmp_path):
     return LocalStorage(tmp_path / "storage")
 
 
-def header_user(x_plan: str = Header(default="free")):
-    """테스트 전용: 로그인한 사용자 대신. X-Plan 헤더로 그 사용자의 플랜을 정한다
-    (실제 서버는 헤더를 보지 않고 로그인한 계정의 플랜을 쓴다 → test_auth.py에서 확인)"""
-    from app.models import User
+def get_db_dependency():
+    from app.db import get_db
 
-    return User(id=0, username="tester", display_name="Tester", plan=x_plan if x_plan in ("free", "pro") else "free", language="ko")
+    return get_db
+
+
+def header_user(x_plan: str = Header(default="free"), db=Depends(get_db_dependency())):
+    """테스트 전용: 로그인한 사용자 대신. 'tester' 계정으로 로그인한 것처럼 하고, X-Plan 헤더로 플랜을 정한다
+    (실제 서버는 헤더를 보지 않고 로그인한 계정의 플랜을 쓴다 → test_auth.py에서 확인)"""
+    from sqlalchemy import select
+
+    from app.models import User
+    from app.permissions import bind_user
+
+    user = db.scalar(select(User).where(User.username == "tester"))
+    if user is None:
+        user = User(username="tester", password_hash="-", display_name="Tester", plan="free", language="ko")
+        db.add(user)
+        db.flush()
+    user.plan = x_plan if x_plan in ("free", "pro") else "free"
+    bind_user(db, user)
+    return user
 
 
 @pytest.fixture
