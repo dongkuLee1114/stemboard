@@ -1,4 +1,5 @@
-import type { CompressorParams, Effect, EqBand, EqParams, Track } from '../api'
+import type { CompressorParams, DelayParams, Effect, EqBand, EqParams, Track } from '../api'
+import { DELAY_NOTES } from './effectSpecs'
 
 /**
  * 이펙트 소리 처리에 필요한 계산 (Web Audio 노드를 만들지 않는 순수 함수 → 테스트로 확인).
@@ -131,3 +132,36 @@ export function compensationDelays(latencies: Map<number, number>): { total: num
   const total = Math.max(0, ...latencies.values())
   return { total, delays: new Map([...latencies].map(([id, l]) => [id, total - l])) }
 }
+
+// ---------- Delay ----------
+
+/** 딜레이 버퍼 길이 (초). 1/1 음표도 60 BPM까지는 들어간다. 더 느리면 이 길이로 줄인다 */
+export const MAX_DELAY_SECONDS = 4
+/** 피드백 루프 안의 딜레이는 브라우저 처리 단위(128샘플)보다 짧을 수 없다 → 넉넉히 10ms부터 */
+export const MIN_DELAY_SECONDS = 0.01
+
+/** 딜레이 시간 (초): 박자면 프로젝트 BPM으로 계산 (4분음표 = 60/BPM초) */
+export function delaySeconds(p: Pick<DelayParams, 'time' | 'time_ms'>, bpm: number): number {
+  const note = DELAY_NOTES.find((n) => n.value === p.time)
+  const seconds = note ? (note.beats * 60) / bpm : p.time_ms / 1000
+  return Math.min(MAX_DELAY_SECONDS, Math.max(MIN_DELAY_SECONDS, seconds))
+}
+
+/** 원음·딜레이 비율 (등전력: 50%에서 둘 다 −3 dB → 섞어도 소리 크기가 일정) */
+export function delayMix(mixPct: number): { dry: number; wet: number } {
+  const angle = (Math.min(100, Math.max(0, mixPct)) / 100) * (Math.PI / 2)
+  return { dry: Math.cos(angle), wet: Math.sin(angle) }
+}
+
+/**
+ * 피드백 루프 안의 [Low Cut, High Cut]. 반복될 때마다 한 번씩 통과해서 점점 어두워진다.
+ * 끝값(Off)이면 아무것도 바꾸지 않는 필터 (루프 안이라 아주 작은 깎임도 반복되며 쌓이기 때문)
+ */
+export function delayFilters(p: Pick<DelayParams, 'low_cut_hz' | 'high_cut_hz'>): [BiquadSpec, BiquadSpec] {
+  const low: BiquadSpec =
+    p.low_cut_hz <= 20 ? PASS_THROUGH : { type: 'highpass', frequency: p.low_cut_hz, Q: BUTTERWORTH_Q_DB, gain: 0 }
+  const high: BiquadSpec =
+    p.high_cut_hz >= 20000 ? PASS_THROUGH : { type: 'lowpass', frequency: p.high_cut_hz, Q: BUTTERWORTH_Q_DB, gain: 0 }
+  return [low, high]
+}
+

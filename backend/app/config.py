@@ -6,7 +6,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    # extra=ignore: .env에 지금은 안 쓰는 값(예전 INVITE_CODE 등)이 남아 있어도 서버가 켜지게
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     database_url: str
 
@@ -23,10 +24,6 @@ class Settings(BaseSettings):
 
     # 스템 업로드 한 번의 최대 크기 (MB). 192kHz 32비트 스테레오 5분이 약 460MB
     max_upload_mb: int = 500
-
-    # ---------- 접근 제한 ----------
-    # 값이 있으면 이 코드를 입력한 사람만 쓸 수 있다 (배포용). 비워 두면 누구나 (로컬 개발)
-    invite_code: str | None = None
 
     # ---------- 화면 ----------
     # 빌드된 프론트엔드 폴더 (frontend/dist). 지정하면 FastAPI가 화면까지 함께 보낸다 (배포용)
@@ -47,7 +44,7 @@ class Settings(BaseSettings):
                 return "postgresql+psycopg://" + url[len(prefix) :]
         return url
 
-    @field_validator("invite_code", "gemini_api_key", "r2_account_id", "r2_access_key_id", "r2_secret_access_key", "r2_bucket")
+    @field_validator("gemini_api_key", "r2_account_id", "r2_access_key_id", "r2_secret_access_key", "r2_bucket")
     @classmethod
     def blank_is_none(cls, value: str | None) -> str | None:
         """환경변수를 빈 값으로 두면 '설정 안 함'으로 본다 (앞뒤 공백도 정리)"""

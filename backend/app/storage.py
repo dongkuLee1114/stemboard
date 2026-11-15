@@ -2,7 +2,7 @@ import hashlib
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 CHUNK_SIZE = 1024 * 1024  # 1 MB 단위로 읽어서, 큰 스템도 메모리에 통째로 올리지 않음
 
@@ -14,6 +14,18 @@ class Storage(Protocol):
     def exists(self, key: str) -> bool: ...
     def open(self, key: str) -> BinaryIO: ...
     def delete(self, key: str) -> None: ...
+
+
+@runtime_checkable
+class DirectUploads(Protocol):
+    """브라우저가 서버를 거치지 않고 저장소에 바로 올릴 수 있는 저장소 (R2).
+
+    서버는 '이 키에 1시간 동안 올려도 된다'는 서명된 주소만 만들어 주고, 파일은 브라우저 → R2로 간다.
+    """
+
+    def presigned_put(self, key: str, content_type: str, expires: int = 3600) -> str: ...
+    def size(self, key: str) -> int | None: ...
+    def read_head(self, key: str, length: int) -> bytes: ...
 
 
 class LocalStorage:
@@ -136,6 +148,34 @@ class R2Storage:
     def delete(self, key: str) -> None:
         # 없는 키를 지워도 에러가 나지 않는다 (LocalStorage의 missing_ok와 같음)
         self.client.delete_object(Bucket=self.bucket, Key=self._check(key))
+
+    # ---------- 브라우저 직접 업로드 ----------
+
+    def presigned_put(self, key: str, content_type: str, expires: int = 3600) -> str:
+        """이 주소로 PUT하면 key에 저장된다 (expires초 동안만 유효, 같은 Content-Type으로 보내야 함)"""
+        return self.client.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": self.bucket, "Key": self._check(key), "ContentType": content_type},
+            ExpiresIn=expires,
+        )
+
+    def size(self, key: str) -> int | None:
+        """저장된 파일 크기 (없으면 None)"""
+        from botocore.exceptions import ClientError
+
+        try:
+            res = self.client.head_object(Bucket=self.bucket, Key=self._check(key))
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return None
+            raise
+        return int(res["ContentLength"])
+
+    def read_head(self, key: str, length: int) -> bytes:
+        """파일 앞부분만 받는다 (WAV 헤더 확인용. 전체를 받지 않아서 빠름)"""
+        res = self.client.get_object(Bucket=self.bucket, Key=self._check(key), Range=f"bytes=0-{length - 1}")
+        with res["Body"] as body:
+            return body.read()
 
 
 def open_seekable(storage: Storage, key: str) -> BinaryIO:

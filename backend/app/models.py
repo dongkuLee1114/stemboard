@@ -28,6 +28,7 @@ MAX_EFFECTS_PER_TRACK = 10  # FL Studio 믹서 슬롯 수와 같게
 class EffectType(StrEnum):
     EQ = "eq"
     COMPRESSOR = "compressor"
+    DELAY = "delay"
 
 
 class StretchMode(StrEnum):
@@ -190,7 +191,7 @@ class Effect(Base):
 
     __tablename__ = "effects"
     __table_args__ = (
-        CheckConstraint("type IN ('eq', 'compressor')", name="ck_effects_type"),
+        CheckConstraint("type IN ('eq', 'compressor', 'delay')", name="ck_effects_type"),
         CheckConstraint("position >= 0", name="ck_effects_position"),
     )
 
@@ -257,3 +258,41 @@ class MemoTranslation(Base):
     )
 
     memo: Mapped[Memo] = relationship(back_populates="translations")
+
+
+# ---------- 계정 ----------
+
+
+class User(Base):
+    """로그인 계정. 비밀번호는 원문이 아니라 되돌릴 수 없는 해시(argon2)로만 저장한다."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("plan IN ('free', 'pro')", name="ck_users_plan"),
+        CheckConstraint("language IN ('ko', 'en', 'ja')", name="ck_users_language"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # 로그인 아이디 (소문자로 저장)
+    username: Mapped[str] = mapped_column(String(40), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    # 화면·메모 작성자에 보이는 이름
+    display_name: Mapped[str] = mapped_column(String(40))
+    plan: Mapped[str] = mapped_column(String(8), default="free", server_default="free")
+    # 선호 언어 (나중에 메모 자동 번역의 기준)
+    language: Mapped[str] = mapped_column(String(8), default="ko", server_default="ko")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class LoginSession(Base):
+    """로그인 상태 하나 (브라우저 하나). 쿠키에는 무작위 토큰, DB에는 그 해시만 둔다
+    → DB가 보여도 남의 로그인을 흉내 낼 수 없다. 로그아웃하면 이 줄을 지운다."""
+
+    __tablename__ = "sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    user: Mapped[User] = relationship()

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   COMPRESSOR_PARAMS,
+  DELAY_NOTES,
+  DELAY_PARAMS,
+  DELAY_TIME_MS,
   EQ_FREQ,
   EQ_GAIN,
   EQ_Q,
@@ -149,5 +152,52 @@ describe('effect specs', () => {
     expect(formatParam(comp('attack_ms'), 3)).toBe('3.0 ms')
     expect(formatParam(comp('release_ms'), 250)).toBe('250 ms')
     expect(formatParam(comp('ratio'), 4)).toBe('4.0:1')
+  })
+})
+
+describe('delay specs', () => {
+  it('딜레이 기본값이 백엔드 DelayParams와 같다', () => {
+    expect(defaultParams('delay')).toEqual({
+      time: '1/8D',
+      time_ms: 375,
+      feedback_pct: 40,
+      ping_pong: false,
+      low_cut_hz: 100,
+      high_cut_hz: 8000,
+      mix_pct: 30,
+    })
+  })
+
+  it('백엔드가 받는 박자 값과 같은 목록 (+ free)', () => {
+    expect(DELAY_NOTES.map((n) => n.value).sort()).toEqual(
+      ['1/1', '1/2', '1/2D', '1/2T', '1/4', '1/4D', '1/4T', '1/8', '1/8D', '1/8T', '1/16', '1/16D', '1/16T', '1/32'].sort(),
+    )
+  })
+
+  it('점음표 = ×1.5, 셋잇단 = ×2/3', () => {
+    const beats = (v: string) => DELAY_NOTES.find((n) => n.value === v)!.beats
+    for (const base of ['1/2', '1/4', '1/8', '1/16']) {
+      if (DELAY_NOTES.some((n) => n.value === `${base}D`)) expect(beats(`${base}D`)).toBeCloseTo(beats(base) * 1.5)
+      if (DELAY_NOTES.some((n) => n.value === `${base}T`)) expect(beats(`${base}T`)).toBeCloseTo((beats(base) * 2) / 3)
+    }
+  })
+
+  it('퍼센트 표시', () => {
+    const feedback = DELAY_PARAMS.find((p) => p.key === 'feedback_pct')!
+    expect(formatParam(feedback, 40)).toBe('40%')
+    expect(formatParam(DELAY_PARAMS.find((p) => p.key === 'low_cut_hz')!, 20)).toBe('Off')
+    expect(formatParam(DELAY_PARAMS.find((p) => p.key === 'high_cut_hz')!, 20000)).toBe('Off')
+    expect(formatParam(DELAY_TIME_MS, 375)).toBe('375 ms')
+  })
+
+  it('딜레이 노브 범위가 백엔드와 같다', () => {
+    const range = Object.fromEntries([...DELAY_PARAMS, DELAY_TIME_MS].map((p) => [p.key, [p.min, p.max]]))
+    expect(range).toEqual({
+      time_ms: [10, 2000],
+      feedback_pct: [0, 95],
+      low_cut_hz: [20, 2000],
+      high_cut_hz: [1000, 20000],
+      mix_pct: [0, 100],
+    })
   })
 })

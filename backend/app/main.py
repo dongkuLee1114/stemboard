@@ -5,7 +5,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import access
+from app import auth
 from app.config import settings
 from app.db import get_db
 from app.routers import effects, memos, projects, stems, tracks
@@ -25,23 +25,22 @@ def health_db(db: Session = Depends(get_db)):
     return {"database": "ok"}
 
 
-api.include_router(access.router)
-api.include_router(projects.router)
-api.include_router(stems.router)
-api.include_router(tracks.router)
-api.include_router(effects.router)
-api.include_router(memos.router)
+api.include_router(auth.router)
+# 아래는 모두 로그인한 계정만 (로그인 안 했으면 401 login_required)
+logged_in = [Depends(auth.get_current_user)]
+for module in (projects, stems, tracks, effects, memos):
+    api.include_router(module.router, dependencies=logged_in)
 app.include_router(api)
 
 
+@app.exception_handler(auth.LoginRequired)
+def login_required(request: Request, exc: auth.LoginRequired):
+    return JSONResponse({"detail": "로그인이 필요해요", "code": "login_required"}, status_code=status.HTTP_401_UNAUTHORIZED)
+
+
 @app.middleware("http")
-async def guard(request: Request, call_next):
-    """모든 요청 앞에서: 1) 초대 코드 확인 2) 너무 큰 업로드는 받기 전에 거절"""
-    if access.needs_invite(request.url.path) and not access.has_access(request):
-        return JSONResponse(
-            {"detail": "초대 코드를 입력해주세요", "code": "invite_required"},
-            status_code=status.HTTP_401_UNAUTHORIZED,
-        )
+async def limit_upload_size(request: Request, call_next):
+    """너무 큰 업로드는 받기 전에 거절"""
     length = request.headers.get("content-length", "")
     if length.isdigit() and int(length) > settings.max_upload_mb * 1024 * 1024:
         return JSONResponse(

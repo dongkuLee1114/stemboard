@@ -18,8 +18,8 @@ interface Props {
   /** 새 메모가 들어갈 위치 (재생 시작 위치) */
   draftTick: number
   selectedId: number | null
+  /** 작성자 = 로그인한 계정 이름 */
   author: string
-  onAuthorChange: (name: string) => void
   target: TargetSetting
   onTargetChange: (target: TargetSetting) => void
   /** 번역 중인 메모 */
@@ -91,14 +91,9 @@ export function MemoPanel(props: Props) {
           }}
         />
         <div className="memo-compose-row">
-          <input
-            className="memo-author"
-            value={props.author}
-            maxLength={40}
-            placeholder="이름"
-            aria-label="작성자 이름"
-            onChange={(e) => props.onAuthorChange(e.target.value)}
-          />
+          <span className="memo-author" title="작성자 (로그인한 계정)">
+            {props.author}
+          </span>
           <select value={trackId ?? ''} aria-label="트랙" onChange={(e) => setTrackId(e.target.value ? Number(e.target.value) : null)}>
             <option value="">전체</option>
             {props.tracks.map((t) => (

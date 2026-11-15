@@ -73,10 +73,6 @@ def test_rejects_non_audio(client, project):
     assert res.status_code == 400
 
 
-def test_rejects_unknown_plan(client, project):
-    assert upload(client, project["id"], wav_bytes(), plan="vip").status_code == 422
-
-
 def test_rejects_bad_bpm(client, project):
     assert upload(client, project["id"], wav_bytes(), bpm=0).status_code == 422
 

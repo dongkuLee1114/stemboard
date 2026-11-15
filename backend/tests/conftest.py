@@ -10,6 +10,7 @@ os.environ["DATABASE_URL"] = os.environ.get(
 from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
+from fastapi import Header  # noqa: E402
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
@@ -40,7 +41,6 @@ def db(migrated_db):
     transaction.rollback()
     connection.close()
 
-    
 
 @pytest.fixture
 def storage(tmp_path):
@@ -49,9 +49,36 @@ def storage(tmp_path):
     return LocalStorage(tmp_path / "storage")
 
 
+def header_user(x_plan: str = Header(default="free")):
+    """테스트 전용: 로그인한 사용자 대신. X-Plan 헤더로 그 사용자의 플랜을 정한다
+    (실제 서버는 헤더를 보지 않고 로그인한 계정의 플랜을 쓴다 → test_auth.py에서 확인)"""
+    from app.models import User
+
+    return User(id=0, username="tester", display_name="Tester", plan=x_plan if x_plan in ("free", "pro") else "free", language="ko")
+
+
 @pytest.fixture
 def client(db, storage):
-    """API 테스트용 클라이언트. DB는 테스트 트랜잭션, 저장소는 임시 폴더로 바꿔 끼운다."""
+    """API 테스트용 클라이언트. DB는 테스트 트랜잭션, 저장소는 임시 폴더로 바꿔 끼우고,
+    로그인은 header_user로 대신한다 (기존 API 테스트는 로그인 절차 없이 기능만 본다)."""
+    from fastapi.testclient import TestClient
+
+    from app.auth import get_current_user
+    from app.db import get_db
+    from app.deps import get_storage
+    from app.main import app
+
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_storage] = lambda: storage
+    app.dependency_overrides[get_current_user] = header_user
+    with TestClient(app) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def real_client(db, storage):
+    """로그인까지 진짜로 하는 클라이언트 (계정·쿠키·세션 테스트용)"""
     from fastapi.testclient import TestClient
 
     from app.db import get_db
@@ -63,7 +90,8 @@ def client(db, storage):
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
-    
+
+
 @pytest.fixture
 def project(client):
     """API로 만든 테스트용 프로젝트 (JSON 응답)."""

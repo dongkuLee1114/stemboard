@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import type { CompressorParams, Effect, EffectPatch, EffectType, EqBand, EqParams, Plan, Track } from '../api'
+import type { CompressorParams, DelayParams, DelayTime, Effect, EffectPatch, EffectType, EqBand, EqParams, Plan, Track } from '../api'
+import { delaySeconds } from '../audio/dsp'
 import {
   COMPRESSOR_PARAMS,
+  DELAY_NOTES,
+  DELAY_PARAMS,
+  DELAY_TIME_MS,
   EFFECT_NAMES,
   EFFECT_TYPES,
   EQ_BAND_COLORS,
@@ -22,6 +26,8 @@ export const MAX_EFFECTS = 10
 interface Props {
   track: Track
   plan: Plan
+  /** 프로젝트 BPM (딜레이 시간을 ms로 보여줄 때) */
+  bpm: number
   /** 컴프레서가 지금 줄이고 있는 양 (dB) */
   getReduction: (effectId: number) => number
   onAdd: (type: EffectType) => void
@@ -36,7 +42,7 @@ interface Props {
  * 아래쪽 이펙트 패널: 선택한 트랙의 이펙트 체인. 왼쪽에서 오른쪽 순서로 소리가 통과한다.
  * Free 플랜에서는 추가·조절을 막고 소리에도 적용하지 않는다 (빼기·순서 바꾸기는 가능).
  */
-export function EffectsPanel({ track, plan, getReduction, onAdd, onChange, onDelete, onMove, onClose }: Props) {
+export function EffectsPanel({ track, plan, bpm, getReduction, onAdd, onChange, onDelete, onMove, onClose }: Props) {
   const locked = plan !== 'pro'
   const effects = [...track.effects].sort((a, b) => a.position - b.position || a.id - b.id)
   const full = effects.length >= MAX_EFFECTS
@@ -59,7 +65,7 @@ export function EffectsPanel({ track, plan, getReduction, onAdd, onChange, onDel
               onClick={() => onAdd(type)}
               title={
                 locked
-                  ? 'Pro 플랜 전용 (오른쪽 위에서 Pro로 바꾸면 쓸 수 있어요)'
+                  ? 'Pro 플랜 전용 (Pro 계정으로 로그인하면 쓸 수 있어요)'
                   : full
                     ? `트랙 하나에 ${MAX_EFFECTS}개까지`
                     : `${EFFECT_NAMES[type].name} 추가`
@@ -97,6 +103,7 @@ export function EffectsPanel({ track, plan, getReduction, onAdd, onChange, onDel
               index={i}
               count={effects.length}
               locked={locked}
+              bpm={bpm}
               getReduction={getReduction}
               onChange={(patch) => onChange(effect, patch)}
               onDelete={() => onDelete(effect)}
@@ -114,13 +121,14 @@ interface CardProps {
   index: number
   count: number
   locked: boolean
+  bpm: number
   getReduction: (effectId: number) => number
   onChange: (patch: EffectPatch) => void
   onDelete: () => void
   onMove: (delta: -1 | 1) => void
 }
 
-function EffectCard({ effect, index, count, locked, getReduction, onChange, onDelete, onMove }: CardProps) {
+function EffectCard({ effect, index, count, locked, bpm, getReduction, onChange, onDelete, onMove }: CardProps) {
   const name = EFFECT_NAMES[effect.type].name
   const on = effect.enabled
 
@@ -154,6 +162,8 @@ function EffectCard({ effect, index, count, locked, getReduction, onChange, onDe
       <div className="fx-card-body">
         {effect.type === 'eq' ? (
           <EqEditor params={effect.params} locked={locked} dim={locked || !on} onChange={onChange} />
+        ) : effect.type === 'delay' ? (
+          <DelayEditor params={effect.params} locked={locked} bpm={bpm} onChange={onChange} />
         ) : (
           <CompressorEditor
             params={effect.params}
@@ -278,6 +288,69 @@ function CompressorEditor({ params, locked, reduction, onChange }: CompressorEdi
         ))}
       </div>
       <ReductionMeter reduction={reduction} />
+    </div>
+  )
+}
+
+interface DelayEditorProps {
+  params: DelayParams
+  locked: boolean
+  bpm: number
+  onChange: (patch: EffectPatch) => void
+}
+
+/** 딜레이: 시간(박자 또는 ms) · Ping-Pong · Feedback · Low/High Cut · Mix */
+function DelayEditor({ params, locked, bpm, onChange }: DelayEditorProps) {
+  const free = params.time === 'free'
+  const ms = Math.round(delaySeconds(params, bpm) * 1000)
+  return (
+    <div className="fx-knobs-row fx-delay">
+      <div className="fx-delay-time">
+        <label className="fx-field">
+          <span>Time</span>
+          <select
+            value={params.time}
+            disabled={locked}
+            aria-label="딜레이 시간"
+            onChange={(e) => onChange({ params: { time: e.target.value as DelayTime } })}
+          >
+            {DELAY_NOTES.map((n) => (
+              <option key={n.value} value={n.value}>
+                {n.label}
+              </option>
+            ))}
+            <option value="free">Free (ms)</option>
+          </select>
+        </label>
+        {free ? (
+          <Knob spec={DELAY_TIME_MS} value={params.time_ms} disabled={locked} onChange={(v) => onChange({ params: { time_ms: v } })} />
+        ) : (
+          <span className="fx-delay-ms" title={`${bpm} BPM 기준`}>
+            {ms} ms
+          </span>
+        )}
+        <button
+          className={`fx-toggle ${params.ping_pong ? 'on' : ''}`}
+          aria-pressed={params.ping_pong}
+          disabled={locked}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => onChange({ params: { ping_pong: !params.ping_pong } })}
+          title="메아리가 왼쪽·오른쪽을 번갈아 가며 튄다"
+        >
+          Ping-Pong
+        </button>
+      </div>
+      <div className="fx-knobs">
+        {DELAY_PARAMS.map((p) => (
+          <Knob
+            key={p.key}
+            spec={p}
+            value={params[p.key] as number}
+            disabled={locked}
+            onChange={(v) => onChange({ params: { [p.key]: v } })}
+          />
+        ))}
+      </div>
     </div>
   )
 }

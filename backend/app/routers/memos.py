@@ -2,9 +2,10 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.auth import get_current_user
 from app.db import get_db
 from app.deps import get_translator
-from app.models import Memo, MemoTranslation, Track, text_digest
+from app.models import Memo, MemoTranslation, Track, User, text_digest
 from app.routers.projects import get_project_or_404
 from app.schemas import MemoCreate, MemoOut, MemoUpdate, TranslateRequest, TranslationResult
 from app.translate import TranslationError, Translator
@@ -28,11 +29,13 @@ def check_track(track_id: int | None, project_id: int, db: Session) -> None:
 
 
 @router.post("/projects/{project_id}/memos", response_model=MemoOut, status_code=status.HTTP_201_CREATED)
-def create_memo(project_id: int, body: MemoCreate, db: Session = Depends(get_db)):
+def create_memo(
+    project_id: int, body: MemoCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)
+):
     project = get_project_or_404(project_id, db)
     check_track(body.track_id, project.id, db)
-    memo = Memo(project_id=project.id, **body.model_dump())
-    memo.author = memo.author.strip() or "익명"
+    memo = Memo(project_id=project.id, **body.model_dump(exclude={"author"}))
+    memo.author = user.display_name  # 작성자 = 로그인한 계정
     db.add(memo)
     db.commit()
     db.refresh(memo)

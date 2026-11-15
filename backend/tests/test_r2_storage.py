@@ -105,12 +105,15 @@ def test_connect_uses_r2_endpoint():
 def r2_client(db, r2):
     from fastapi.testclient import TestClient
 
+    from app.auth import get_current_user
     from app.db import get_db
     from app.deps import get_storage
     from app.main import app
+    from tests.conftest import header_user
 
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_storage] = lambda: r2
+    app.dependency_overrides[get_current_user] = header_user
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
@@ -152,3 +155,34 @@ def test_save_keeps_source_file_open_and_rewound(r2):
     r2.save("x.wav", src)
     assert not src.closed
     assert src.read() == b"abcdef"
+
+
+# ---------- 직접 업로드용 기능 ----------
+
+
+def test_presigned_put_then_size_and_head(r2):
+    import requests
+
+    url = r2.presigned_put("stems/ab/x.wav", "audio/wav")
+
+    assert requests.put(url, data=b"RIFF1234WAVEfmt ", headers={"Content-Type": "audio/wav"}).status_code == 200
+    assert r2.size("stems/ab/x.wav") == 16
+    assert r2.read_head("stems/ab/x.wav", 12) == b"RIFF1234WAVE"
+
+
+def test_real_r2_presigned_url_shape():
+    # 네트워크 없이 서명만 만들어 본다: R2 주소, 서명 v4, 1시간, 체크섬 강제 없음(브라우저가 못 붙이는 헤더)
+    url = R2Storage.connect("abc123", "key", "secret", "stemboard-audio").presigned_put("stems/ab/x.wav", "audio/wav")
+    assert url.startswith("https://abc123.r2.cloudflarestorage.com/stemboard-audio/stems/ab/x.wav?")
+    assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in url and "X-Amz-Expires=3600" in url
+    assert "checksum" not in url.lower()
+    assert "content-type" in url.lower()  # 서명에 Content-Type이 포함됨 → 브라우저가 같은 값을 보내야 함
+
+
+def test_size_missing_is_none(r2):
+    assert r2.size("nothing.wav") is None
+
+
+def test_presigned_put_rejects_bad_key(r2):
+    with pytest.raises(ValueError):
+        r2.presigned_put("../evil.wav", "audio/wav")

@@ -39,10 +39,19 @@ def test_r2_complete_ok():
 
 
 def test_blank_values_mean_unset():
-    s = Settings(**BASE, database_url="postgresql://x", invite_code="  ", gemini_api_key="")
-    assert s.invite_code is None and s.gemini_api_key is None
+    s = Settings(**BASE, database_url="postgresql://x", gemini_api_key="  ")
+    assert s.gemini_api_key is None
 
 
-def test_defaults_are_local_and_open():
+def test_defaults_are_local():
     s = Settings(**BASE, database_url="postgresql://x")
-    assert s.storage_backend == "local" and s.invite_code is None and s.frontend_dist is None
+    assert s.storage_backend == "local" and s.frontend_dist is None
+
+
+def test_leftover_old_env_values_do_not_break_startup(monkeypatch, tmp_path):
+    # Render에 예전 INVITE_CODE가 남아 있거나 .env에 안 쓰는 값이 있어도 서버가 켜져야 한다
+    monkeypatch.setenv("INVITE_CODE", "asdf")
+    env = tmp_path / ".env"
+    env.write_text("DATABASE_URL=postgresql://x\nINVITE_CODE=asdf\nSOMETHING_OLD=1\n")
+    s = Settings(_env_file=env)
+    assert s.database_url.startswith("postgresql+psycopg://")

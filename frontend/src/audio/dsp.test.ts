@@ -9,6 +9,11 @@ import {
   compensationDelays,
   compressorOutputGain,
   eqBands,
+  MAX_DELAY_SECONDS,
+  delayFilters,
+  delayMix,
+  delaySeconds,
+  BUTTERWORTH_Q_DB,
 } from './dsp'
 import { defaultParams } from './effectSpecs'
 
@@ -112,5 +117,43 @@ describe('지연 보정', () => {
 
   it('트랙이 없으면 0', () => {
     expect(compensationDelays(new Map()).total).toBe(0)
+  })
+})
+
+describe('delay', () => {
+  it('박자 → 초 (4분음표 = 60/BPM)', () => {
+    expect(delaySeconds({ time: '1/4', time_ms: 0 }, 120)).toBeCloseTo(0.5)
+    expect(delaySeconds({ time: '1/8D', time_ms: 0 }, 120)).toBeCloseTo(0.375)
+    expect(delaySeconds({ time: '1/8T', time_ms: 0 }, 120)).toBeCloseTo(1 / 6)
+    expect(delaySeconds({ time: '1/16', time_ms: 0 }, 128)).toBeCloseTo(0.1171875)
+    expect(delaySeconds({ time: '1/1', time_ms: 0 }, 60)).toBeCloseTo(4)
+  })
+
+  it('free면 ms 값을 그대로', () => {
+    expect(delaySeconds({ time: 'free', time_ms: 250 }, 120)).toBeCloseTo(0.25)
+  })
+
+  it('버퍼보다 길면 최대 길이로, 너무 짧으면 10ms로', () => {
+    expect(delaySeconds({ time: '1/1', time_ms: 0 }, 30)).toBe(MAX_DELAY_SECONDS)
+    expect(delaySeconds({ time: '1/32', time_ms: 0 }, 999)).toBeCloseTo(0.01)
+  })
+
+  it('믹스는 등전력 (0% = 원음만, 100% = 메아리만, 50% = 둘 다 −3 dB)', () => {
+    expect(delayMix(0)).toEqual({ dry: 1, wet: 0 })
+    const full = delayMix(100)
+    expect(full.dry).toBeCloseTo(0)
+    expect(full.wet).toBeCloseTo(1)
+    const half = delayMix(50)
+    expect(half.dry).toBeCloseTo(Math.SQRT1_2)
+    expect(half.dry ** 2 + half.wet ** 2).toBeCloseTo(1)
+  })
+
+  it('Off면 필터가 소리를 전혀 바꾸지 않는다 (루프 안에서 깎임이 쌓이지 않게)', () => {
+    const [low, high] = delayFilters({ low_cut_hz: 20, high_cut_hz: 20000 })
+    expect(low).toMatchObject({ type: 'peaking', gain: 0 })
+    expect(high).toMatchObject({ type: 'peaking', gain: 0 })
+    const [hp, lp] = delayFilters({ low_cut_hz: 150, high_cut_hz: 6000 })
+    expect(hp).toMatchObject({ type: 'highpass', frequency: 150, Q: BUTTERWORTH_Q_DB })
+    expect(lp).toMatchObject({ type: 'lowpass', frequency: 6000, Q: BUTTERWORTH_Q_DB })
   })
 })

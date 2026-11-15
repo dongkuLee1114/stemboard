@@ -39,6 +39,8 @@ export interface MixOptions {
   proFeatures: boolean
   masterDb: number
   ringMod: RingModSettings
+  /** 프로젝트 BPM (딜레이를 박자에 맞추는 데 씀) */
+  bpm: number
 }
 
 export interface MeterReading {
@@ -81,6 +83,7 @@ export class AudioEngine {
     proFeatures: false,
     masterDb: 0,
     ringMod: { on: true, mix: 1, driveDb: 0, lpfHz: 20000, attackMs: 0, releaseMs: 0 },
+    bpm: 120,
   }
   /** Attack/Release 엔벨로프 처리기 (불러오기 전이나 실패하면 null → 엔벨로프 없이 순수 RMSC) */
   private envelope: AudioWorkletNode | null = null
@@ -411,10 +414,10 @@ export class AudioEngine {
     for (const effect of effects) {
       const unit = nodes.units.get(effect.id)
       if (unit && unit.type === effect.type) {
-        unit.update(effect.params, true)
+        unit.update(effect.params, true, { bpm: this.options.bpm })
       } else {
         unit?.dispose()
-        nodes.units.set(effect.id, createEffectUnit(ctx, effect))
+        nodes.units.set(effect.id, createEffectUnit(ctx, effect, { bpm: this.options.bpm }))
       }
     }
 

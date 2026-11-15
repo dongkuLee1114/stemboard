@@ -1,4 +1,4 @@
-import type { CompressorParams, EffectParams, EffectType, EqBand, EqBandType, EqParams } from '../api'
+import type { CompressorParams, DelayParams, DelayTime, EffectParams, EffectType, EqBand, EqBandType, EqParams } from '../api'
 
 /**
  * 이펙트 설정값 정의 (화면의 노브와 기본값). 이펙트 용어는 DAW 공통이라 영어로 쓴다.
@@ -15,7 +15,8 @@ export interface ParamSpec {
   max: number
   default: number
   step: number
-  unit: 'hz' | 'db' | 'ms' | 'ratio' | 'q' | 'pct'
+  /** pct: 0~1 값을 %로 표시 / percent: 이미 0~100인 값 */
+  unit: 'hz' | 'db' | 'ms' | 'ratio' | 'q' | 'pct' | 'percent'
   curve: Curve
   /** 가운데(0)를 기준으로 양쪽으로 움직이는 값 (EQ 게인) */
   bipolar?: boolean
@@ -28,6 +29,7 @@ export interface ParamSpec {
 export const EFFECT_NAMES: Record<EffectType, { name: string; short: string }> = {
   eq: { name: 'Parametric EQ', short: 'EQ' },
   compressor: { name: 'Compressor', short: 'Comp' },
+  delay: { name: 'Delay', short: 'Delay' },
 }
 
 export const EFFECT_TYPES = Object.keys(EFFECT_NAMES) as EffectType[]
@@ -83,6 +85,41 @@ export const COMPRESSOR_PARAMS: (ParamSpec & { key: keyof CompressorParams })[] 
   { key: 'makeup_db', label: 'Makeup', min: 0, max: 24, default: 0, step: 0.1, unit: 'db', curve: 'linear' },
 ]
 
+// ---------- Delay ----------
+
+/** 고를 수 있는 시간 (박자 이름 → 4분음표 몇 개). free는 ms 노브를 쓴다 */
+export const DELAY_NOTES: { value: Exclude<DelayTime, 'free'>; label: string; beats: number }[] = [
+  { value: '1/1', label: '1/1', beats: 4 },
+  { value: '1/2D', label: '1/2 dotted', beats: 3 },
+  { value: '1/2', label: '1/2', beats: 2 },
+  { value: '1/2T', label: '1/2 triplet', beats: 4 / 3 },
+  { value: '1/4D', label: '1/4 dotted', beats: 1.5 },
+  { value: '1/4', label: '1/4', beats: 1 },
+  { value: '1/4T', label: '1/4 triplet', beats: 2 / 3 },
+  { value: '1/8D', label: '1/8 dotted', beats: 0.75 },
+  { value: '1/8', label: '1/8', beats: 0.5 },
+  { value: '1/8T', label: '1/8 triplet', beats: 1 / 3 },
+  { value: '1/16D', label: '1/16 dotted', beats: 0.375 },
+  { value: '1/16', label: '1/16', beats: 0.25 },
+  { value: '1/16T', label: '1/16 triplet', beats: 1 / 6 },
+  { value: '1/32', label: '1/32', beats: 0.125 },
+]
+
+export const DELAY_TIME_MS: ParamSpec = { key: 'time_ms', label: 'Time', min: 10, max: 2000, default: 375, step: 1, unit: 'ms', curve: 'log' }
+
+/** 시간·핑퐁을 뺀 노브들 (화면 순서) */
+export const DELAY_PARAMS: (ParamSpec & { key: keyof DelayParams })[] = [
+  { key: 'feedback_pct', label: 'Feedback', min: 0, max: 95, default: 40, step: 1, unit: 'percent', curve: 'linear' },
+  { key: 'low_cut_hz', label: 'Low Cut', min: 20, max: 2000, default: 100, step: 1, unit: 'hz', curve: 'log', floorLabel: 'Off' },
+  { key: 'high_cut_hz', label: 'High Cut', min: 1000, max: 20000, default: 8000, step: 1, unit: 'hz', curve: 'log', ceilLabel: 'Off' },
+  { key: 'mix_pct', label: 'Mix', min: 0, max: 100, default: 30, step: 1, unit: 'percent', curve: 'linear' },
+]
+
+export function defaultDelay(): DelayParams {
+  const knobs = Object.fromEntries(DELAY_PARAMS.map((p) => [p.key, p.default]))
+  return { time: '1/8D', time_ms: DELAY_TIME_MS.default, ping_pong: false, ...knobs } as DelayParams
+}
+
 // ---------- 마스터 · 링 모듈레이션 ----------
 
 export const MASTER_GAIN: ParamSpec = {
@@ -119,9 +156,12 @@ export function defaultCompressor(): CompressorParams {
 
 export function defaultParams(type: 'eq'): EqParams
 export function defaultParams(type: 'compressor'): CompressorParams
+export function defaultParams(type: 'delay'): DelayParams
 export function defaultParams(type: EffectType): EffectParams
 export function defaultParams(type: EffectType): EffectParams {
-  return type === 'eq' ? { bands: defaultEqBands() } : defaultCompressor()
+  if (type === 'eq') return { bands: defaultEqBands() }
+  if (type === 'delay') return defaultDelay()
+  return defaultCompressor()
 }
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x))
@@ -190,6 +230,8 @@ export function formatParam(spec: ParamSpec, value: number): string {
   switch (spec.unit) {
     case 'pct':
       return `${Math.round(value * 100)}%`
+    case 'percent':
+      return `${Math.round(value)}%`
     case 'hz':
       return value >= 1000 ? `${(value / 1000).toFixed(value >= 10000 ? 1 : 2)} kHz` : `${Math.round(value)} Hz`
     case 'db':

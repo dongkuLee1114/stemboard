@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
-import { stemAudioUrl, uploadStem, type Plan, type Stem } from '../api'
+import { stemAudioUrl, uploadStem, type Plan, type Stem, type UploadProgress } from '../api'
 import { stemHue } from '../timeline/draw'
 import { STEM_DRAG_TYPE } from './Playlist'
 import { formatBitDepth, formatDuration, formatSampleRate } from '../format'
@@ -23,7 +23,7 @@ interface Props {
 const CONFIRM_MS = 3000
 
 type Pending =
-  | { key: number; file: File; status: 'uploading' }
+  | { key: number; file: File; status: 'uploading'; progress?: UploadProgress }
   | { key: number; file: File; status: 'error'; message: string }
 
 export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace, clipCounts, onDelete, onDeleteAll }: Props) {
@@ -47,7 +47,9 @@ export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace, clipC
   async function uploadOne(file: File, key: number) {
     setPending((prev) => [...prev.filter((p) => p.key !== key), { key, file, status: 'uploading' }])
     try {
-      const stem = await uploadStem(projectId, file, plan)
+      const stem = await uploadStem(projectId, file, (progress) =>
+        setPending((prev) => prev.map((p) => (p.key === key && p.status === 'uploading' ? { ...p, progress } : p))),
+      )
       setPending((prev) => prev.filter((p) => p.key !== key)) // 성공하면 목록에서 빼고 스템 목록으로
       onUploaded(stem)
     } catch (err) {
@@ -126,7 +128,15 @@ export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace, clipC
       {pending.map((p) => (
         <div key={p.key} className={`pending ${p.status}`}>
           <div className="stem-name">{p.file.name}</div>
-          <div className="stem-meta">{p.status === 'uploading' ? '업로드 중…' : p.message}</div>
+          <div className="stem-meta">{p.status === 'uploading' ? progressText(p.progress) : p.message}</div>
+          {p.status === 'uploading' && (
+            <div className="upload-bar" aria-hidden>
+              <div
+                className={p.progress?.phase === 'uploading' ? '' : 'indeterminate'}
+                style={{ width: `${Math.round((p.progress?.phase === 'uploading' ? (p.progress.fraction ?? 0) : 1) * 100)}%` }}
+              />
+            </div>
+          )}
           {p.status === 'error' && (
             <div className="pending-actions">
               <button className="link" onClick={() => void uploadOne(p.file, p.key)}>
@@ -198,4 +208,10 @@ export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace, clipC
       {stems.length === 0 && pending.length === 0 && <p className="empty">아직 스템이 없어요</p>}
     </aside>
   )
+}
+
+function progressText(p: UploadProgress | undefined): string {
+  if (!p || p.phase === 'reading') return '파일 읽는 중…'
+  if (p.phase === 'saving') return '저장 중…'
+  return `업로드 중… ${Math.round((p.fraction ?? 0) * 100)}%`
 }

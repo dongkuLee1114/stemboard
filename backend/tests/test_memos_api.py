@@ -49,7 +49,8 @@ def test_create_memo(client, project):
     assert res.status_code == 201
     memo = res.json()
     assert memo["project_id"] == project["id"]
-    assert (memo["tick"], memo["author"], memo["text"]) == (3840, "Dankidz", "킥 좀 더 펀치있게")
+    # 작성자는 보낸 값(Dankidz)이 아니라 로그인한 계정 이름
+    assert (memo["tick"], memo["author"], memo["text"]) == (3840, "Tester", "킥 좀 더 펀치있게")
     assert (memo["todo"], memo["done"], memo["track_id"]) == (True, False, None)
     assert memo["translations"] == []
 
@@ -62,7 +63,7 @@ def test_project_detail_lists_memos_by_position(client, project):
 
 @pytest.mark.parametrize(
     "body",
-    [{"tick": -1}, {"text": ""}, {"text": "x" * 2001}, {"author": ""}, {"author": "x" * 41}, {"todo": "maybe"}],
+    [{"tick": -1}, {"text": ""}, {"text": "x" * 2001}, {"author": "x" * 41}, {"todo": "maybe"}],
 )
 def test_create_validation(client, project, body):
     assert add_memo(client, project["id"], **body).status_code == 422

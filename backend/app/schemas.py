@@ -27,6 +27,34 @@ class StemOut(BaseModel):
     created_at: datetime
 
 
+class StemDirectInit(BaseModel):
+    """브라우저 직접 업로드 1단계: 브라우저가 파일을 읽어서 알아낸 정보"""
+
+    filename: str = Field(min_length=1, max_length=1000)
+    size_bytes: int = Field(gt=44)  # WAV 헤더(44바이트)보다는 커야 함
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sample_rate: int = Field(gt=0, le=768000)
+    channels: int = Field(ge=1, le=32)
+    frames: int = Field(ge=0)
+    subtype: str = Field(min_length=1, max_length=20)
+    bpm: float | None = Field(default=None, gt=0, le=999)
+
+
+class StemDirectComplete(StemDirectInit):
+    """2단계(올린 뒤): 같은 정보 + 브라우저가 계산한 파형 피크 (int8 바이트열을 base64로)"""
+
+    peaks: str | None = Field(default=None, max_length=8_000_000)
+
+
+class DirectUploadTicket(BaseModel):
+    """upload: url로 PUT한 뒤 complete를 부른다 / exists: 같은 내용이 이미 있어서 바로 complete /
+    server: 이 서버는 직접 업로드를 못 하니(로컬 저장소) 예전처럼 서버로 올린다"""
+
+    mode: Literal["upload", "exists", "server"]
+    url: str | None = None
+    headers: dict[str, str] = {}
+
+
 class StemUpdate(BaseModel):
     bpm: float | None = Field(default=None, gt=0, le=999)
 
@@ -143,7 +171,7 @@ class StemsDeleted(BaseModel):
 
 # ---------- 이펙트 ----------
 
-EffectTypeName = Literal["eq", "compressor"]
+EffectTypeName = Literal["eq", "compressor", "delay"]
 
 
 EQ_BAND_COUNT = 8
@@ -199,7 +227,27 @@ class CompressorParams(BaseModel):
     makeup_db: float = Field(default=0, ge=0, le=24)
 
 
-EFFECT_PARAMS: dict[str, type[BaseModel]] = {"eq": EqParams, "compressor": CompressorParams}
+# 딜레이 시간: 박자 단위 (D = 점음표 ×1.5, T = 셋잇단 ×2/3) 또는 ms(free)
+DelayTime = Literal[
+    "1/1", "1/2", "1/2D", "1/2T", "1/4", "1/4D", "1/4T", "1/8", "1/8D", "1/8T", "1/16", "1/16D", "1/16T", "1/32", "free"
+]
+
+
+class DelayParams(BaseModel):
+    """딜레이. 시간은 프로젝트 BPM에 맞추거나(기본) ms로 직접 정한다"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    time: DelayTime = "1/8D"
+    time_ms: float = Field(default=375, ge=10, le=2000)  # time이 free일 때만 쓴다
+    feedback_pct: float = Field(default=40, ge=0, le=95)  # 100이면 끝없이 커지므로 95까지
+    ping_pong: bool = False
+    low_cut_hz: float = Field(default=100, ge=20, le=2000)  # 반복될수록 저음을 깎는다 (20 = 끔)
+    high_cut_hz: float = Field(default=8000, ge=1000, le=20000)  # 반복될수록 고음을 깎는다 (20000 = 끔)
+    mix_pct: float = Field(default=30, ge=0, le=100)
+
+
+EFFECT_PARAMS: dict[str, type[BaseModel]] = {"eq": EqParams, "compressor": CompressorParams, "delay": DelayParams}
 
 
 class EffectOut(BaseModel):
@@ -311,7 +359,8 @@ class MemoOut(BaseModel):
 class MemoCreate(BaseModel):
     tick: int = Field(ge=0)
     track_id: int | None = None
-    author: str = Field(min_length=1, max_length=40)
+    # 예전 화면 호환용: 보내도 무시한다. 작성자는 로그인한 계정 이름
+    author: str | None = Field(default=None, max_length=40)
     text: str = Field(min_length=1, max_length=2000)
     todo: bool = False
 
@@ -336,6 +385,19 @@ class TranslationResult(BaseModel):
     text: str
     # True면 저장해 둔 번역을 그대로 돌려준 것 (Gemini를 부르지 않음)
     cached: bool
+
+
+class ProjectSummary(BaseModel):
+    """프로젝트 목록의 한 줄"""
+
+    id: int
+    name: str
+    bpm: float
+    stem_count: int
+    track_count: int
+    memo_count: int
+    created_at: datetime
+    updated_at: datetime
 
 
 class ProjectDetail(ProjectOut):

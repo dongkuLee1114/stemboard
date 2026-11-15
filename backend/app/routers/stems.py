@@ -1,4 +1,7 @@
+import base64
+import binascii
 import io
+import math
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile, status
@@ -8,15 +11,16 @@ import logging
 from sqlalchemy import delete, exists, func, select
 from sqlalchemy.orm import Session
 
-from app.audio import InvalidAudioError, probe
+from app.audio import AudioInfo, InvalidAudioError, probe
+from app.config import settings
 from app.db import get_db
 from app.deps import get_plan, get_storage
 from app.models import Clip, Stem, StretchMode, Track
 from app.peaks import SAMPLES_PER_PEAK, compute_peaks, peaks_key
 from app.plans import Plan, PlanLimitError, check_upload
 from app.routers.projects import get_project_or_404
-from app.schemas import StemOut, StemsDeleted, StemUpdate
-from app.storage import Storage, open_seekable, sha256_of, stem_key
+from app.schemas import DirectUploadTicket, StemDirectComplete, StemDirectInit, StemOut, StemsDeleted, StemUpdate
+from app.storage import DirectUploads, Storage, open_seekable, sha256_of, stem_key
 
 router = APIRouter(tags=["stems"])
 log = logging.getLogger(__name__)
@@ -67,11 +71,15 @@ def upload_stem(
         storage.save(peaks_key(digest), io.BytesIO(compute_peaks(data)))
 
     # 4) DB에 정보 기록
+    return add_stem_row(db, project, digest, file.filename, size, info, bpm)
+
+
+def add_stem_row(db: Session, project, digest: str, filename: str | None, size: int, info: AudioInfo, bpm: float | None) -> Stem:
     stem = Stem(
         project=project,
         sha256=digest,
-        storage_key=key,
-        original_filename=clean_filename(file.filename),
+        storage_key=stem_key(digest),
+        original_filename=clean_filename(filename),
         size_bytes=size,
         sample_rate=info.sample_rate,
         channels=info.channels,
@@ -83,6 +91,98 @@ def upload_stem(
     db.commit()
     db.refresh(stem)
     return stem
+
+
+# ---------- 브라우저 → R2 직접 업로드 ----------
+# 1) direct: 브라우저가 파일을 읽어 알아낸 정보(해시·포맷)를 보내면, 플랜을 확인하고 R2에 올릴 주소를 준다
+# 2) 브라우저가 그 주소로 파일을 R2에 바로 올린다 (서버를 거치지 않아서 빠르고, 서버 CPU도 안 씀)
+# 3) direct/complete: 정말 올라왔는지(크기·WAV 헤더) 확인하고, 브라우저가 계산한 파형과 함께 기록한다
+
+WAV_CONTENT_TYPE = "audio/wav"
+# 포맷별 샘플 1개의 바이트 수 (파일 크기가 말이 되는지 확인용)
+BYTES_PER_SAMPLE = {"PCM_U8": 1, "PCM_16": 2, "PCM_24": 3, "PCM_32": 4, "FLOAT": 4, "DOUBLE": 8}
+
+
+def check_declared(body: StemDirectInit, plan: Plan) -> AudioInfo:
+    """브라우저가 알려준 정보로 크기 제한·플랜 규칙·크기 일관성을 확인한다"""
+    if body.size_bytes > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, f"파일이 너무 커요 (최대 {settings.max_upload_mb}MB)")
+    info = AudioInfo(sample_rate=body.sample_rate, channels=body.channels, frames=body.frames, subtype=body.subtype)
+    try:
+        check_upload(info, plan)
+    except PlanLimitError as e:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(e)) from e
+    width = BYTES_PER_SAMPLE.get(body.subtype)
+    if width and body.frames * body.channels * width > body.size_bytes:
+        raise HTTPException(422, "파일 크기가 오디오 정보와 맞지 않아요")
+    return info
+
+
+@router.post("/projects/{project_id}/stems/direct", response_model=DirectUploadTicket)
+def start_direct_upload(
+    project_id: int,
+    body: StemDirectInit,
+    db: Session = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+    plan: Plan = Depends(get_plan),
+):
+    get_project_or_404(project_id, db)
+    db.close()
+    check_declared(body, plan)
+    if not isinstance(storage, DirectUploads):
+        return DirectUploadTicket(mode="server")
+    key = stem_key(body.sha256)
+    if storage.size(key) == body.size_bytes:
+        return DirectUploadTicket(mode="exists")  # 같은 내용이 이미 있음 → 올릴 필요 없음
+    return DirectUploadTicket(
+        mode="upload",
+        url=storage.presigned_put(key, WAV_CONTENT_TYPE),
+        headers={"Content-Type": WAV_CONTENT_TYPE},
+    )
+
+
+def expected_peaks_len(frames: int) -> int:
+    return 2 * math.ceil(frames / SAMPLES_PER_PEAK)
+
+
+@router.post(
+    "/projects/{project_id}/stems/direct/complete", response_model=StemOut, status_code=status.HTTP_201_CREATED
+)
+def complete_direct_upload(
+    project_id: int,
+    body: StemDirectComplete,
+    db: Session = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+    plan: Plan = Depends(get_plan),
+):
+    project = get_project_or_404(project_id, db)
+    info = check_declared(body, plan)
+    if not isinstance(storage, DirectUploads):
+        raise HTTPException(status.HTTP_409_CONFLICT, "이 서버는 직접 업로드를 쓰지 않아요")
+
+    key = stem_key(body.sha256)
+    size = storage.size(key)
+    if size is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "업로드가 끝나지 않았어요. 다시 시도해주세요")
+    if size != body.size_bytes:
+        raise HTTPException(422, "올라간 파일 크기가 맞지 않아요. 다시 시도해주세요")
+    head = storage.read_head(key, 12)
+    if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+        remove_unused_files({body.sha256}, db, storage)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "WAV 파일만 업로드할 수 있습니다")
+
+    # 파형: 브라우저가 계산한 것을 저장 (모양이 이상하면 버리고, 처음 볼 때 서버가 계산)
+    if body.peaks and not storage.exists(peaks_key(body.sha256)):
+        try:
+            peaks = base64.b64decode(body.peaks, validate=True)
+        except (binascii.Error, ValueError):
+            peaks = b""
+        if len(peaks) == expected_peaks_len(body.frames):
+            storage.save(peaks_key(body.sha256), io.BytesIO(peaks))
+        else:
+            log.warning("브라우저가 보낸 파형 길이가 맞지 않아 버립니다 (%d)", len(peaks))
+
+    return add_stem_row(db, project, body.sha256, body.filename, size, info, body.bpm)
 
 
 def get_stem_or_404(stem_id: int, db: Session) -> Stem:

@@ -1,3 +1,5 @@
+import { analyzeWav, type WavAnalysis } from './wav'
+
 export type Plan = 'free' | 'pro'
 
 /** 백엔드 StemOut과 같은 모양 */
@@ -52,7 +54,7 @@ export interface Clip {
   stretch_mode: StretchMode
 }
 
-export type EffectType = 'eq' | 'compressor'
+export type EffectType = 'eq' | 'compressor' | 'delay'
 
 export type EqBandType = 'low_cut' | 'low_shelf' | 'peak' | 'notch' | 'high_shelf' | 'high_cut'
 
@@ -82,6 +84,36 @@ export interface CompressorParams {
   makeup_db: number
 }
 
+/** 딜레이 시간: 박자(D = 점음표, T = 셋잇단) 또는 free(ms) */
+export type DelayTime =
+  | '1/1'
+  | '1/2'
+  | '1/2D'
+  | '1/2T'
+  | '1/4'
+  | '1/4D'
+  | '1/4T'
+  | '1/8'
+  | '1/8D'
+  | '1/8T'
+  | '1/16'
+  | '1/16D'
+  | '1/16T'
+  | '1/32'
+  | 'free'
+
+/** 백엔드 DelayParams와 같은 모양 */
+export interface DelayParams {
+  time: DelayTime
+  /** time이 free일 때만 쓰임 */
+  time_ms: number
+  feedback_pct: number
+  ping_pong: boolean
+  low_cut_hz: number
+  high_cut_hz: number
+  mix_pct: number
+}
+
 interface EffectBase {
   id: number
   track_id: number
@@ -94,8 +126,9 @@ interface EffectBase {
 export type Effect =
   | (EffectBase & { type: 'eq'; params: EqParams })
   | (EffectBase & { type: 'compressor'; params: CompressorParams })
+  | (EffectBase & { type: 'delay'; params: DelayParams })
 
-export type EffectParams = EqParams | CompressorParams
+export type EffectParams = EqParams | CompressorParams | DelayParams
 
 export interface Track {
   id: number
@@ -185,40 +218,52 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       throw new ApiError(0, '서버에 연결하지 못해 저장되지 않았습니다. 잠시 후 다시 시도해주세요')
     }
   }
+  return parseResponse<T>(res)
+}
+
+async function parseResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    if (res.status === 401) await checkInviteRequired(res.clone())
+    if (res.status === 401) await checkLoginRequired(res.clone())
     throw new ApiError(res.status, await errorMessage(res))
   }
   if (res.status === 204) return undefined as T
   return res.json()
 }
 
-// ---------- 초대 코드 (배포 서버 접근 제한) ----------
+// ---------- 계정 (로그인) ----------
 
-/** 서버가 "초대 코드가 필요하다"고 답하면 inviteEvents에 이 이벤트를 보낸다 → 코드 입력 화면이 뜬다 */
-export const INVITE_REQUIRED_EVENT = 'invite-required'
-export const inviteEvents = new EventTarget()
+/** 서버가 "로그인이 필요하다"고 답하면(로그인이 만료됨 등) authEvents에 이 이벤트를 보낸다 → 로그인 화면 */
+export const LOGIN_REQUIRED_EVENT = 'login-required'
+export const authEvents = new EventTarget()
 
-async function checkInviteRequired(res: Response) {
+async function checkLoginRequired(res: Response) {
   try {
     const body = await res.json()
-    if (body.code === 'invite_required') inviteEvents.dispatchEvent(new Event(INVITE_REQUIRED_EVENT))
+    if (body.code === 'login_required') authEvents.dispatchEvent(new Event(LOGIN_REQUIRED_EVENT))
   } catch {
-    // JSON이 아니면 초대 코드와 무관한 401
+    // JSON이 아니면 로그인과 무관한 401
   }
 }
 
-export interface InviteStatus {
-  /** 이 서버가 초대 코드를 요구하는지 */
-  required: boolean
-  /** 이 브라우저가 이미 코드를 입력했는지 */
-  ok: boolean
+/** 로그인한 계정 (백엔드 UserOut) */
+export interface AuthUser {
+  id: number
+  username: string
+  /** 화면·메모 작성자에 보이는 이름 */
+  display_name: string
+  plan: Plan
+  language: LangCode
 }
 
-export const getInviteStatus = () => request<InviteStatus>('/api/invite')
+/** 지금 로그인한 계정 (안 했으면 user: null) */
+export const getMe = () => request<{ user: AuthUser | null }>('/api/auth/me')
 
-/** 맞으면 서버가 쿠키를 준다 (이후 요청은 자동으로 통과) */
-export const enterInvite = (code: string) => request<void>('/api/invite', { method: 'POST', ...json({ code }) })
+/** 맞으면 서버가 로그인 쿠키를 준다 (이후 요청은 자동으로 이 계정) */
+export const login = (username: string, password: string) =>
+  request<AuthUser>('/api/auth/login', { method: 'POST', ...json({ username, password }) })
+
+/** 서버의 로그인 기록을 지운다 (이 브라우저의 쿠키도 무효) */
+export const logout = () => request<void>('/api/auth/logout', { method: 'POST' })
 
 const json = (body: unknown): RequestInit => ({
   headers: { 'Content-Type': 'application/json' },
@@ -229,6 +274,22 @@ export const createProject = (name: string, bpm = 120) =>
   request<Project>('/api/projects', { method: 'POST', ...json({ name, bpm }) })
 
 export const getProject = (id: number) => request<ProjectDetail>(`/api/projects/${id}`)
+
+/** 프로젝트 목록의 한 줄 */
+export interface ProjectSummary {
+  id: number
+  name: string
+  bpm: number
+  stem_count: number
+  track_count: number
+  memo_count: number
+  created_at: string
+  updated_at: string
+}
+
+export const listProjects = () => request<ProjectSummary[]>('/api/projects')
+
+export const deleteProject = (id: number) => request<void>(`/api/projects/${id}`, { method: 'DELETE' })
 
 export type ProjectPatch = Partial<
   Pick<
@@ -247,21 +308,128 @@ export type ProjectPatch = Partial<
   >
 >
 
-/** 링 모듈레이션 설정(rm_*)은 Pro 전용이라 플랜을 같이 보낸다 */
-export const updateProject = (id: number, patch: ProjectPatch, plan: Plan = 'free') =>
+/** 링 모듈레이션 설정(rm_*)은 Pro 전용 (서버가 로그인한 계정의 플랜으로 확인) */
+export const updateProject = (id: number, patch: ProjectPatch) =>
   request<Project>(`/api/projects/${id}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', 'X-Plan': plan },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
   })
 
-export function uploadStem(projectId: number, file: File, plan: Plan): Promise<Stem> {
+// ---------- 스템 업로드 ----------
+// 배포 서버(R2): 브라우저가 파일을 읽어 정보·파형을 구하고, R2에 바로 올린 뒤 서버에는 기록만 부탁한다.
+// 로컬 개발(폴더 저장소)이나 직접 업로드가 안 될 때: 예전처럼 서버로 올린다.
+
+export type UploadPhase = 'reading' | 'uploading' | 'saving'
+
+export interface UploadProgress {
+  phase: UploadPhase
+  /** 올리는 중일 때 0~1 */
+  fraction?: number
+}
+
+interface DirectUploadTicket {
+  mode: 'upload' | 'exists' | 'server'
+  url: string | null
+  headers: Record<string, string>
+}
+
+export async function uploadStem(
+  projectId: number,
+  file: File,
+  onProgress?: (p: UploadProgress) => void,
+): Promise<Stem> {
+  onProgress?.({ phase: 'reading' })
+  let analysis: WavAnalysis
+  try {
+    analysis = await analyzeWav(file)
+  } catch {
+    // 브라우저가 못 읽는 파일 → 서버가 정확한 이유(WAV 아님 등)를 알려주게 예전 방식으로
+    return uploadViaServer(projectId, file, onProgress)
+  }
+  const { info } = analysis
+  const body = {
+    filename: file.name,
+    size_bytes: file.size,
+    sha256: analysis.sha256,
+    sample_rate: info.sampleRate,
+    channels: info.channels,
+    frames: info.frames,
+    subtype: info.subtype,
+  }
+  const base = `/api/projects/${projectId}/stems/direct`
+  const ticket = await request<DirectUploadTicket>(base, { method: 'POST', ...json(body) })
+  if (ticket.mode === 'server') return uploadViaServer(projectId, file, onProgress)
+
+  if (ticket.mode === 'upload' && ticket.url) {
+    onProgress?.({ phase: 'uploading', fraction: 0 })
+    try {
+      await sendWithProgress('PUT', ticket.url, file, ticket.headers, (f) => onProgress?.({ phase: 'uploading', fraction: f }))
+    } catch (err) {
+      // 저장소 설정(CORS 등) 문제로 직접 못 올리면, 느리더라도 서버를 거쳐 올린다
+      console.warn('R2 직접 업로드 실패 → 서버를 거쳐 올립니다:', err)
+      return uploadViaServer(projectId, file, onProgress)
+    }
+  }
+  onProgress?.({ phase: 'saving' })
+  return request<Stem>(`${base}/complete`, { method: 'POST', ...json({ ...body, peaks: analysis.peaks }) })
+}
+
+/** 예전 방식: 파일을 서버로 보낸다 (서버가 확인·파형 계산·저장) */
+async function uploadViaServer(
+  projectId: number,
+  file: File,
+  onProgress?: (p: UploadProgress) => void,
+): Promise<Stem> {
   const form = new FormData()
   form.append('file', file)
-  return request<Stem>(`/api/projects/${projectId}/stems`, {
-    method: 'POST',
-    body: form,
-    headers: { 'X-Plan': plan }, // 임시: 로그인 구현 전까지 플랜을 헤더로 전달
+  onProgress?.({ phase: 'uploading', fraction: 0 })
+  let res: Response
+  try {
+    res = await sendWithProgress(
+      'POST',
+      `/api/projects/${projectId}/stems`,
+      form,
+      {},
+      (f) => onProgress?.({ phase: f < 1 ? 'uploading' : 'saving', fraction: f }),
+      true,
+    )
+  } catch {
+    throw new ApiError(0, '서버에 연결하지 못해 업로드되지 않았습니다. 잠시 후 다시 시도해주세요')
+  }
+  return parseResponse<Stem>(res)
+}
+
+/**
+ * 진행률을 알 수 있는 전송 (fetch는 올리는 진행률을 알려주지 않아서 XMLHttpRequest 사용).
+ * allowHttpErrors가 false면 2xx가 아닐 때 실패로 본다 (R2 직접 업로드)
+ */
+function sendWithProgress(
+  method: string,
+  url: string,
+  body: Blob | FormData,
+  headers: Record<string, string>,
+  onProgress: (fraction: number) => void,
+  allowHttpErrors = false,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open(method, url)
+    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total)
+    }
+    xhr.onload = () => {
+      if (!allowHttpErrors && (xhr.status < 200 || xhr.status >= 300)) {
+        reject(new Error(`저장소 응답 ${xhr.status}`))
+        return
+      }
+      const type = xhr.getResponseHeader('Content-Type') ?? 'application/json'
+      resolve(new Response(xhr.status === 204 ? null : xhr.responseText, { status: xhr.status, headers: { 'Content-Type': type } }))
+    }
+    xhr.onerror = () => reject(new Error('연결 실패'))
+    xhr.onabort = () => reject(new Error('취소됨'))
+    xhr.send(body)
   })
 }
 
@@ -310,11 +478,11 @@ export type TrackPatch = Partial<
   Pick<Track, 'name' | 'position' | 'gain_db' | 'pan' | 'muted' | 'locked' | 'sidechain' | 'ring_mod'>
 >
 
-/** sidechain·ring_mod는 Pro 전용이라 플랜을 같이 보낸다 */
-export const updateTrack = (trackId: number, patch: TrackPatch, plan: Plan = 'free') =>
+/** sidechain·ring_mod는 Pro 전용 (서버가 로그인한 계정의 플랜으로 확인) */
+export const updateTrack = (trackId: number, patch: TrackPatch) =>
   request<Track>(`/api/tracks/${trackId}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', 'X-Plan': plan },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
   })
 
@@ -361,27 +529,23 @@ export const deleteClip = (clipId: number) =>
 
 // ---------- 이펙트 ----------
 
-// 임시: 로그인 구현 전까지 플랜을 헤더로 전달
-const planHeader = (plan: Plan) => ({ 'X-Plan': plan })
-
-const jsonWithPlan = (body: unknown, plan: Plan): RequestInit => ({
-  headers: { 'Content-Type': 'application/json', ...planHeader(plan) },
-  body: JSON.stringify(body),
-})
 
 /** 트랙 맨 아래에 이펙트 추가 (Pro 전용). params를 안 주면 기본값 */
-export const addEffect = (trackId: number, type: EffectType, plan: Plan, params?: Partial<EffectParams>) =>
+export const addEffect = (trackId: number, type: EffectType, params?: Partial<EffectParams>) =>
   request<Effect>(`/api/tracks/${trackId}/effects`, {
     method: 'POST',
-    ...jsonWithPlan(params ? { type, params } : { type }, plan),
+    ...json(params ? { type, params } : { type }),
   })
 
 /** params는 보낸 키만 바뀐다 (EQ는 bands 8개를 통째로) */
-export type EffectPatch = { enabled?: boolean; params?: Partial<EqParams> | Partial<CompressorParams> }
+export type EffectPatch = {
+  enabled?: boolean
+  params?: Partial<EqParams> | Partial<CompressorParams> | Partial<DelayParams>
+}
 
 /** 켜기/끄기·설정값 바꾸기 (Pro 전용). params는 보낸 값만 바뀐다 */
-export const updateEffect = (effectId: number, patch: EffectPatch, plan: Plan) =>
-  request<Effect>(`/api/effects/${effectId}`, { method: 'PATCH', ...jsonWithPlan(patch, plan) })
+export const updateEffect = (effectId: number, patch: EffectPatch) =>
+  request<Effect>(`/api/effects/${effectId}`, { method: 'PATCH', ...json(patch) })
 
 /** 이펙트 빼기 (Free도 가능) */
 export const deleteEffect = (effectId: number) => request<void>(`/api/effects/${effectId}`, { method: 'DELETE' })

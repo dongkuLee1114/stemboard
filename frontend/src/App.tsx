@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import {
   addEffect,
+  ApiError,
   clipBatch,
   createClip,
   createMemo,
@@ -39,11 +40,13 @@ import { BpmInput } from './components/BpmInput'
 import { EffectsPanel } from './components/EffectsPanel'
 import { MasterControl } from './components/MasterControl'
 import { MemoPanel, type NewMemoInput } from './components/MemoPanel'
+import { ProjectPicker } from './components/ProjectPicker'
 import { RingModPanel } from './components/RingModPanel'
 import { Playlist } from './components/Playlist'
 import { StemBrowser } from './components/StemBrowser'
 import { Transport } from './components/Transport'
-import { loadCurrentProject } from './currentProject'
+import { useAuth } from './auth'
+import { loadProjectId, markOpened, saveProjectId, startingProject } from './currentProject'
 import { clipCountsByStem, withoutStems } from './stems'
 import { openTodoCount, type TargetSetting } from './memos'
 import { clipEndTick, snapUp } from './timeline/edit'
@@ -52,28 +55,64 @@ import { applyStateChanges, type StateChange } from './timeline/trackState'
 import { ticksPerBar, type Grid, type Tempo } from './timeline/time'
 import './App.css'
 
-/** 프로젝트를 불러올 때까지 기다렸다가 작업 화면을 보여준다 */
+type Start =
+  | { kind: 'loading' }
+  | { kind: 'ready'; project: ProjectDetail }
+  | { kind: 'pick'; notFoundId?: number }
+  | { kind: 'error'; message: string }
+
+/**
+ * 어떤 프로젝트를 열지 정하고(주소 /p/12 → 이 브라우저에서 마지막으로 연 것 → 목록), 불러온 뒤 작업 화면을 보여준다
+ */
 function App() {
-  const [project, setProject] = useState<ProjectDetail | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [start, setStart] = useState<Start>(() =>
+    startingProject(window.location.pathname, loadProjectId()).kind === 'pick' ? { kind: 'pick' } : { kind: 'loading' },
+  )
 
   useEffect(() => {
+    const choice = startingProject(window.location.pathname, loadProjectId())
+    if (choice.kind !== 'open') return
     let cancelled = false
-    loadCurrentProject()
-      .then((p) => {
-        if (!cancelled) setProject(p)
+    getProject(choice.id)
+      .then((project) => {
+        if (cancelled) return
+        markOpened(project.id)
+        setStart({ kind: 'ready', project })
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : '프로젝트를 불러오지 못했습니다')
+        if (cancelled) return
+        if (err instanceof ApiError && err.status === 404) {
+          // 지워진 프로젝트: 주소로 들어왔으면 안내하고, 기억만 해 둔 거면 조용히 목록으로
+          saveProjectId(null)
+          window.history.replaceState(null, '', '/')
+          setStart({ kind: 'pick', notFoundId: choice.from === 'url' ? choice.id : undefined })
+        } else {
+          setStart({ kind: 'error', message: err instanceof Error ? err.message : '프로젝트를 불러오지 못했습니다' })
+        }
       })
     return () => {
       cancelled = true
     }
   }, [])
 
-  if (error) return <main className="center">서버에 연결할 수 없습니다: {error}</main>
-  if (!project) return <main className="center">불러오는 중…</main>
-  return <Workspace project={project} setProject={setProject} />
+  const setProject = useCallback((update: SetStateAction<ProjectDetail | null>) => {
+    setStart((s) => {
+      if (s.kind !== 'ready') return s
+      const next = typeof update === 'function' ? update(s.project) : update
+      return next ? { kind: 'ready', project: next } : s
+    })
+  }, [])
+
+  switch (start.kind) {
+    case 'loading':
+      return <main className="center">불러오는 중…</main>
+    case 'error':
+      return <main className="center">서버에 연결할 수 없습니다: {start.message}</main>
+    case 'pick':
+      return <ProjectPicker notFoundId={start.notFoundId} />
+    case 'ready':
+      return <Workspace project={start.project} setProject={setProject} />
+  }
 }
 
 /** 이 브라우저에만 기억하는 작은 설정 (이름, 번역 언어). 저장소를 못 쓰는 환경이면 그냥 넘어간다 */
@@ -103,18 +142,30 @@ interface WorkspaceProps {
 
 function Workspace({ project, setProject }: WorkspaceProps) {
   const [toast, setToast] = useState<string | null>(null)
+  const [pickerOpen, setPickerOpen] = useState(false)
+
+  async function copyLink() {
+    const url = `${window.location.origin}/p/${project.id}`
+    try {
+      await navigator.clipboard.writeText(url)
+      setToast('링크를 복사했어요. 다른 기기나 팀원에게 보내면 이 프로젝트가 열려요')
+    } catch {
+      setToast(`이 주소를 복사해서 보내주세요: ${url}`)
+    }
+  }
   /** 오류가 아닌 안내 (주황 테두리) */
   const [notice, setNotice] = useState<string | null>(null)
-  const [plan, setPlan] = useState<Plan>('free')
+  const { user, logout } = useAuth()
+  // 플랜은 로그인한 계정에서 (서버도 같은 기준으로 막는다)
+  const plan: Plan = user.plan
   const [grid, setGrid] = useState<Grid>('beat')
-  const [uploading, setUploading] = useState<{ done: number; total: number } | null>(null)
+  const [uploading, setUploading] = useState<{ done: number; total: number; percent?: number } | null>(null)
   const tempId = useRef(-2) // 저장 전 임시 클립 id (-1은 드래그 미리보기용)
   const [fxTrackId, setFxTrackId] = useState<number | null>(null)
 
   // ---- 메모 ----
   const [memoOpen, setMemoOpen] = useState(false)
   const [selectedMemoId, setSelectedMemoId] = useState<number | null>(null)
-  const [author, setAuthor] = useState(() => remembered('web-daw:author', ''))
   const [memoTarget, setMemoTarget] = useState<TargetSetting>(
     () => remembered('web-daw:memo-target', 'auto') as TargetSetting,
   )
@@ -234,8 +285,13 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   const rmSettings = useMemo(() => ringModSettings(project), [project])
   const ringModActive = planRingMod(project.tracks, rmSettings, effectsAllowed).active
   useEffect(() => {
-    engine.setMix(project.tracks, { proFeatures: effectsAllowed, masterDb: project.master_gain_db, ringMod: rmSettings })
-  }, [engine, project.tracks, effectsAllowed, project.master_gain_db, rmSettings])
+    engine.setMix(project.tracks, {
+      proFeatures: effectsAllowed,
+      masterDb: project.master_gain_db,
+      ringMod: rmSettings,
+      bpm: project.bpm,
+    })
+  }, [engine, project.tracks, effectsAllowed, project.master_gain_db, rmSettings, project.bpm])
   const readMeter = useCallback(() => engine.readMeter(), [engine])
   const getReduction = useCallback((effectId: number) => engine.gainReduction(effectId), [engine])
 
@@ -276,11 +332,10 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     const entry = pending.get(track.id) ?? { patch: {}, timer: 0 }
     clearTimeout(entry.timer)
     entry.patch = { ...entry.patch, ...patch }
-    const savePlan = plan
     entry.timer = window.setTimeout(async () => {
       pending.delete(track.id)
       try {
-        await updateTrack(track.id, entry.patch, savePlan)
+        await updateTrack(track.id, entry.patch)
       } catch (err) {
         await resync(err)
       }
@@ -309,12 +364,11 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     const pending = pendingProjectSave.current
     clearTimeout(pending.timer)
     pending.patch = { ...pending.patch, ...patch }
-    const savePlan = plan
     pending.timer = window.setTimeout(async () => {
       const body = pending.patch
       pending.patch = {}
       try {
-        await updateProject(project.id, body, savePlan)
+        await updateProject(project.id, body)
       } catch (err) {
         await resync(err)
       }
@@ -331,7 +385,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
 
   async function addEffectAction(track: Track, type: EffectType) {
     try {
-      const effect = await addEffect(track.id, type, plan)
+      const effect = await addEffect(track.id, type)
       setEffects(track.id, (es) => [...es, effect])
     } catch (err) {
       await resync(err)
@@ -354,11 +408,10 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     clearTimeout(entry.timer)
     if (patch.enabled !== undefined) entry.patch.enabled = patch.enabled
     if (patch.params) entry.patch.params = { ...entry.patch.params, ...patch.params }
-    const savePlan = plan
     entry.timer = window.setTimeout(async () => {
       pending.delete(effect.id)
       try {
-        await updateEffect(effect.id, entry.patch, savePlan)
+        await updateEffect(effect.id, entry.patch)
       } catch (err) {
         await resync(err)
       }
@@ -441,7 +494,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
       const memo = await createMemo(project.id, {
         ...input,
         tick: input.tick ?? startTick,
-        author: author.trim() || '익명',
+        author: user.display_name, // 서버도 로그인한 계정 이름으로 기록한다
       })
       setMemos((ms) => [...ms, memo])
     } catch (err) {
@@ -541,7 +594,9 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     setUploading({ done: 0, total: sorted.length })
     for (const [i, file] of sorted.entries()) {
       try {
-        const stem = await uploadStem(project.id, file, plan)
+        const stem = await uploadStem(project.id, file, (p) =>
+          setUploading({ done: i, total: sorted.length, percent: p.phase === 'uploading' ? Math.round((p.fraction ?? 0) * 100) : undefined }),
+        )
         update((p) => ({ ...p, stems: [...p.stems, stem] }))
         const track = await addTrack(file.name.replace(/\.[^.]+$/, '')) // 확장자 뺀 파일명을 트랙 이름으로
         await createClipAction(track.id, wholeClip(stem, tick))
@@ -632,7 +687,20 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     <div className="daw">
       <header className="topbar">
         <h1>Stemboard</h1>
-        <span className="project-name">{project.name}</span>
+        <button
+          className="project-name"
+          onClick={() => setPickerOpen(true)}
+          title="다른 프로젝트 열기 · 새로 만들기"
+          aria-haspopup="dialog"
+        >
+          {project.name}
+          <span className="caret" aria-hidden>
+            ▾
+          </span>
+        </button>
+        <button className="share-link" onClick={() => void copyLink()} title="이 프로젝트 주소 복사 (다른 기기·팀원에게 보내기)">
+          링크 복사
+        </button>
         {/* key: 서버 값이 바뀌면(되돌리기 등) 입력칸도 새 값으로 다시 시작 */}
         <Transport
           playing={playing}
@@ -649,6 +717,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         {uploading && (
           <span className="uploading">
             업로드 중 {uploading.done}/{uploading.total}
+            {uploading.percent !== undefined && ` · ${uploading.percent}%`}
           </span>
         )}
         <div className="topbar-right">
@@ -674,18 +743,16 @@ function Workspace({ project, setProject }: WorkspaceProps) {
             readMeter={readMeter}
           />
         </div>
-        <div className="plan-toggle" role="radiogroup" aria-label="플랜">
-          {(['free', 'pro'] as const).map((p) => (
-            <button
-              key={p}
-              role="radio"
-              aria-checked={plan === p}
-              className={plan === p ? 'active' : ''}
-              onClick={() => setPlan(p)}
-            >
-              {p === 'free' ? 'Free' : 'Pro'}
-            </button>
-          ))}
+        <div className="account" aria-label="계정">
+          <span className={`plan-badge ${plan}`} title={plan === 'pro' ? 'Pro 플랜: 모든 기능' : 'Free 플랜: 이펙트·링 모듈 잠김'}>
+            {plan === 'pro' ? 'PRO' : 'FREE'}
+          </span>
+          <span className="account-name" title={`@${user.username}`}>
+            {user.display_name}
+          </span>
+          <button className="logout" onClick={() => void logout()}>
+            로그아웃
+          </button>
         </div>
       </header>
 
@@ -739,11 +806,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
             tempo={tempo}
             draftTick={startTick}
             selectedId={selectedMemoId}
-            author={author}
-            onAuthorChange={(name) => {
-              setAuthor(name)
-              remember('web-daw:author', name)
-            }}
+            author={user.display_name}
             target={memoTarget}
             onTargetChange={(t) => {
               setMemoTarget(t)
@@ -765,6 +828,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         <EffectsPanel
           track={fxTrack}
           plan={plan}
+          bpm={project.bpm}
           getReduction={getReduction}
           onAdd={(type) => void addEffectAction(fxTrack, type)}
           onChange={changeEffect}
@@ -774,6 +838,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         />
       )}
 
+      {pickerOpen && <ProjectPicker currentId={project.id} onClose={() => setPickerOpen(false)} />}
       {toast && (
         <div className="toast" role="alert" onClick={() => setToast(null)}>
           {toast}
