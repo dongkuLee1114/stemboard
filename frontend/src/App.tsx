@@ -5,7 +5,6 @@ import {
   joinProject,
   shareProject,
   clipBatch,
-  createClip,
   createMemo,
   createTrack,
   deleteAllStems,
@@ -19,10 +18,12 @@ import {
   updateEffect,
   updateProject,
   updateTrack,
+  updateStem,
   updateTrackStates,
   uploadStem,
   type Clip,
   type ClipBatchInput,
+  type ClipBatchResult,
   type Effect,
   type EffectPatch,
   type EffectType,
@@ -40,6 +41,8 @@ import { AudioEngine } from './audio/engine'
 import { planRingMod, ringModSettings, toggleSidechain } from './audio/ringMod'
 import { BpmInput } from './components/BpmInput'
 import { EffectsPanel } from './components/EffectsPanel'
+import { ExportDialog } from './components/ExportDialog'
+import { exportFileName, renderMix } from './audio/exportMix'
 import { MasterControl } from './components/MasterControl'
 import { MemoPanel, type NewMemoInput } from './components/MemoPanel'
 import { ProjectPicker } from './components/ProjectPicker'
@@ -50,8 +53,10 @@ import { Transport } from './components/Transport'
 import { useAuth } from './auth'
 import { markOpened, shareUrl, startingProject } from './currentProject'
 import { clipCountsByStem, withoutStems } from './stems'
+import { guessBpm } from './stemBpm'
 import { openTodoCount, type TargetSetting } from './memos'
 import { clipEndTick, snapUp } from './timeline/edit'
+import { ClipHistory } from './timeline/history'
 import { findClip, removeClip, upsertClip, type ClipFields } from './timeline/preview'
 import { applyStateChanges, type StateChange } from './timeline/trackState'
 import { ticksPerBar, type Grid, type Tempo } from './timeline/time'
@@ -157,6 +162,7 @@ interface WorkspaceProps {
 function Workspace({ project, setProject }: WorkspaceProps) {
   const [toast, setToast] = useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
 
   async function copyLink() {
     let url: string
@@ -327,7 +333,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         project.bpm,
         project.tracks.map((t) => [
           t.id,
-          t.clips.map((c) => [c.id, c.stem_id, c.start_tick, c.offset_frames, c.length_frames, c.stretch_mode]),
+          t.clips.map((c) => [c.id, c.stem_id, c.start_tick, c.offset_frames, c.length_frames, c.stretch_mode, c.pitch_semitones]),
         ]),
       ]),
     [project.bpm, project.tracks],
@@ -477,6 +483,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   /** 스템 하나 삭제: 그 스템을 쓰는 클립도 함께 (화면은 바로, 서버는 뒤에서) */
   async function deleteStemAction(stem: Stem) {
     engine.forget([stem.id])
+    forgetClipsOf(new Set([stem.id]))
     update((p) => withoutStems(p, new Set([stem.id])))
     try {
       await deleteStem(stem.id)
@@ -489,6 +496,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   async function deleteAllStemsAction(withTracks: boolean) {
     const ids = new Set(project.stems.map((s) => s.id))
     engine.forget(ids)
+    forgetClipsOf(ids)
     if (withTracks) {
       // 곧 사라질 트랙·이펙트의 저장 대기를 취소 (없는 트랙에 저장하려다 오류가 나지 않게)
       for (const pending of [pendingTrackSaves.current, pendingEffectSaves.current]) {
@@ -506,6 +514,25 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     } catch (err) {
       await resync(err)
     }
+  }
+
+  // ---------- 스템 BPM (템포 맞춤의 기준) ----------
+
+  async function changeStemBpm(stem: Stem, bpm: number | null) {
+    update((p) => ({ ...p, stems: p.stems.map((s) => (s.id === stem.id ? { ...s, bpm } : s)) }))
+    try {
+      await updateStem(stem.id, { bpm })
+    } catch (err) {
+      await resync(err)
+    }
+  }
+
+  /** 방금 올린 스템: 목록에 넣고, 미리 풀어 두고, 파일 이름에 'bpm'이 적혀 있으면 BPM도 바로 입력 */
+  function addUploadedStem(stem: Stem) {
+    update((p) => ({ ...p, stems: [...p.stems, stem] }))
+    engine.preload([stem]) // 방금 올린 파일을 미리 풀어 둔다 (다운로드 없음)
+    const guess = stem.bpm === null ? guessBpm(stem.original_filename) : null
+    if (guess?.sure) void changeStemBpm(stem, guess.bpm)
   }
 
   // ---------- 메모 ----------
@@ -581,7 +608,9 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   async function resync(err: unknown) {
     setToast(err instanceof Error ? err.message : '저장하지 못했습니다')
     try {
-      setProject(await getProject(project.id))
+      const fresh = await getProject(project.id)
+      resetServerClips(fresh.tracks)
+      setProject(fresh)
     } catch {
       // 서버가 아예 안 되면 다음 조작 때 다시 시도
     }
@@ -608,6 +637,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     offset_frames: 0,
     length_frames: stem.frames,
     stretch_mode: 'none',
+    pitch_semitones: 0,
   })
 
   /**
@@ -622,8 +652,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         const stem = await uploadStem(project.id, file, (p) =>
           setUploading({ done: i, total: sorted.length, percent: p.phase === 'uploading' ? Math.round((p.fraction ?? 0) * 100) : undefined }),
         )
-        update((p) => ({ ...p, stems: [...p.stems, stem] }))
-        engine.preload([stem])
+        addUploadedStem(stem)
         const track = await addTrack(file.name.replace(/\.[^.]+$/, '')) // 확장자 뺀 파일명을 트랙 이름으로
         await createClipAction(track.id, wholeClip(stem, tick))
       } catch (err) {
@@ -660,27 +689,52 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   }
 
   async function createClipAction(trackId: number, fields: ClipFields) {
-    const temp: Clip = { ...fields, id: tempId.current--, track_id: trackId }
-    setTracks((t) => upsertClip(t, temp))
-    try {
-      const saved = await createClip(trackId, fields)
-      setTracks((t) => upsertClip(removeClip(t, temp.id), saved))
-    } catch (err) {
-      await resync(err)
-    }
+    await clipBatchAction({ create: [{ ...fields, track_id: trackId }] })
   }
 
-  /**
-   * 여러 클립을 한 번에 만들기·바꾸기·지우기 (선택 편집, 자르기, 붙여넣기 …).
-   * 화면은 바로 바꾸고, 서버에는 한 번에 보낸다. 실패하면 서버 상태로 되돌린다.
-   */
-  async function clipBatchAction(input: Partial<ClipBatchInput>) {
-    const batch: ClipBatchInput = { create: input.create ?? [], update: input.update ?? [], delete: input.delete ?? [] }
-    if (batch.create.length + batch.update.length + batch.delete.length === 0) return
+  // ---------- 클립 편집 · 되돌리기 ----------
+  //
+  // 클립 편집은 전부 '배치' 하나로 서버에 보낸다. 화면은 바로 바꾸고(낙관적 업데이트),
+  // 서버 저장은 줄을 세워 하나씩 한다 (되돌리기 기록이 서버 순서와 어긋나지 않게).
 
+  const [history] = useState(() => new ClipHistory())
+  const [historyState, setHistoryState] = useState({ canUndo: false, canRedo: false })
+  const syncHistory = () => setHistoryState({ canUndo: history.canUndo, canRedo: history.canRedo })
+  /** 서버에 저장된 것으로 확인된 클립 (되돌리기의 '바뀌기 전' 모습) */
+  const [serverClips] = useState(() => new Map(project.tracks.flatMap((t) => t.clips.map((c) => [c.id, c]))))
+  const clipQueue = useRef<Promise<void>>(Promise.resolve())
+
+  function resetServerClips(tracks: Track[]) {
+    serverClips.clear()
+    for (const t of tracks) for (const c of t.clips) serverClips.set(c.id, c)
+  }
+
+  /** 스템을 지우면 그 스템의 클립도 서버에서 사라진다. 되돌리기 기록도 비운다 (지운 스템은 되살릴 수 없음) */
+  function forgetClipsOf(stemIds: Set<number>) {
+    for (const [id, c] of serverClips) if (stemIds.has(c.stem_id)) serverClips.delete(id)
+    history.clear()
+    syncHistory()
+  }
+
+  function enqueueClips(task: () => Promise<void>) {
+    clipQueue.current = clipQueue.current.then(async () => {
+      try {
+        await task()
+      } catch (err) {
+        history.clear() // 서버와 어긋났을 수 있으니 기록은 버린다
+        syncHistory()
+        await resync(err)
+      }
+    })
+    return clipQueue.current
+  }
+
+  /** 배치를 화면에 바로 반영. 새 클립은 임시 id로 넣고, 그 임시 클립들을 돌려준다 */
+  function applyBatchLocally(batch: ClipBatchInput): Clip[] {
     const temps: Clip[] = batch.create.map((c) => ({
       offset_frames: 0,
       stretch_mode: 'none',
+      pitch_semitones: 0,
       ...c,
       length_frames: c.length_frames ?? 0,
       id: tempId.current--,
@@ -695,19 +749,68 @@ function Workspace({ project, setProject }: WorkspaceProps) {
       for (const temp of temps) next = upsertClip(next, temp)
       return next
     })
-
-    try {
-      const result = await clipBatch(project.id, batch)
-      setTracks((tracks) => {
-        let next = tracks
-        for (const temp of temps) next = removeClip(next, temp.id)
-        for (const clip of [...result.created, ...result.updated]) next = upsertClip(next, clip)
-        return next
-      })
-    } catch (err) {
-      await resync(err)
-    }
+    return temps
   }
+
+  /** 서버가 저장한 결과로 임시 클립을 바꿔 끼운다 */
+  function applyBatchResult(result: ClipBatchResult, temps: Clip[]) {
+    for (const id of result.deleted) serverClips.delete(id)
+    for (const clip of [...result.created, ...result.updated]) serverClips.set(clip.id, clip)
+    setTracks((tracks) => {
+      let next = tracks
+      for (const temp of temps) next = removeClip(next, temp.id)
+      for (const clip of [...result.created, ...result.updated]) next = upsertClip(next, clip)
+      return next
+    })
+  }
+
+  /**
+   * 여러 클립을 한 번에 만들기·바꾸기·지우기 (선택 편집, 자르기, 붙여넣기 …).
+   * 화면은 바로 바꾸고, 서버에는 한 번에 보낸다. 실패하면 서버 상태로 되돌린다.
+   */
+  function clipBatchAction(input: Partial<ClipBatchInput>) {
+    const batch: ClipBatchInput = { create: input.create ?? [], update: input.update ?? [], delete: input.delete ?? [] }
+    if (batch.create.length + batch.update.length + batch.delete.length === 0) return Promise.resolve()
+
+    const temps = applyBatchLocally(batch)
+    return enqueueClips(async () => {
+      const before = [...batch.update.map((u) => u.id), ...batch.delete].flatMap((id) => serverClips.get(id) ?? [])
+      const result = await clipBatch(project.id, batch)
+      applyBatchResult(result, temps)
+      history.record(before, [...result.created, ...result.updated])
+      syncHistory()
+    })
+  }
+
+  /** Ctrl+Z / Ctrl+Shift+Z: 클립 편집 되돌리기 · 다시 하기 */
+  function undoRedo(direction: 'undo' | 'redo') {
+    void enqueueClips(async () => {
+      const plan = direction === 'undo' ? history.planUndo() : history.planRedo()
+      if (!plan) return
+      const temps = applyBatchLocally(plan.batch)
+      const result = await clipBatch(project.id, plan.batch)
+      applyBatchResult(result, temps)
+      history.finish(plan, result)
+      syncHistory()
+    })
+  }
+
+  const onUndoKey = useEffectEvent((direction: 'undo' | 'redo') => undoRedo(direction))
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || isTyping(e.target)) return
+      const key = e.key.toLowerCase()
+      if (key === 'z') {
+        e.preventDefault()
+        onUndoKey(e.shiftKey ? 'redo' : 'undo')
+      } else if (key === 'y' && !e.shiftKey) {
+        e.preventDefault()
+        onUndoKey('redo')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
 
   return (
     <div className="daw">
@@ -747,6 +850,9 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           </span>
         )}
         <div className="topbar-right">
+          <button className="export-button" onClick={() => setExportOpen(true)} title="곡 전체를 WAV 파일로 내보내기">
+            내보내기
+          </button>
           <button
             className={`memo-button ${memoOpen ? 'open' : ''}`}
             aria-pressed={memoOpen}
@@ -787,10 +893,8 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           projectId={project.id}
           stems={project.stems}
           plan={plan}
-          onUploaded={(stem) => {
-            update((p) => ({ ...p, stems: [...p.stems, stem] }))
-            engine.preload([stem]) // 방금 올린 파일을 미리 풀어 둔다 (다운로드 없음)
-          }}
+          onUploaded={addUploadedStem}
+          onBpmChange={(stem, bpm) => void changeStemBpm(stem, bpm)}
           onPlace={(stem) => void placeStem(stem)}
           clipCounts={clipCounts}
           onDelete={(stem) => void deleteStemAction(stem)}
@@ -804,6 +908,10 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           onGridChange={setGrid}
           onAddTrack={() => void addTrack()}
           onClipBatch={(batch) => void clipBatchAction(batch)}
+          canUndo={historyState.canUndo}
+          canRedo={historyState.canRedo}
+          onUndo={() => undoRedo('undo')}
+          onRedo={() => undoRedo('redo')}
           onDropFiles={(files, tick) => void dropFiles(files, tick)}
           onDropStem={(stemId, trackIndex, tick) => void dropStem(stemId, trackIndex, tick)}
           onTrackChange={changeTrack}
@@ -868,6 +976,23 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         />
       )}
 
+      {exportOpen && (
+        <ExportDialog
+          fileName={exportFileName(project.name, project.bpm)}
+          defaultSampleRate={project.stems.length > 0 && project.stems.every((s) => s.sample_rate === 44100) ? 44100 : 48000}
+          proFeatures={effectsAllowed}
+          render={(sampleRate, onProgress) =>
+            renderMix(
+              engine,
+              project,
+              { proFeatures: effectsAllowed, masterDb: project.master_gain_db, ringMod: rmSettings, bpm: project.bpm },
+              sampleRate,
+              onProgress,
+            )
+          }
+          onClose={() => setExportOpen(false)}
+        />
+      )}
       {pickerOpen && <ProjectPicker currentId={project.id} onClose={() => setPickerOpen(false)} />}
       {toast && (
         <div className="toast" role="alert" onClick={() => setToast(null)}>

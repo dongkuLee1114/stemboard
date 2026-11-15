@@ -24,6 +24,7 @@ function clip(trackId: number, start: number, lengthBars = 1, offset = 0): Clip 
   return {
     id: nextId++,
     track_id: trackId,
+    pitch_semitones: 0,
     stem_id: 1,
     start_tick: start,
     offset_frames: offset,

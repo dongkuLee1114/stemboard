@@ -4,7 +4,8 @@ import type { Clip, Track } from '../api'
  * 드래그 중인 편집의 "미리보기". 서버에 저장하기 전, 화면에만 반영할 변경이다.
  * 마우스를 놓으면 이 값대로 저장하고 미리보기는 지운다. 여러 클립을 한꺼번에 다룬다.
  */
-export type ClipFields = Pick<Clip, 'stem_id' | 'start_tick' | 'offset_frames' | 'length_frames' | 'stretch_mode'>
+export type ClipFields = Pick<Clip, 'stem_id' | 'start_tick' | 'offset_frames' | 'length_frames' | 'stretch_mode'> &
+  Partial<Pick<Clip, 'pitch_semitones'>>
 
 export type Preview =
   | { kind: 'move'; placements: { clipId: number; trackId: number; start_tick: number }[] }
@@ -55,7 +56,7 @@ export function applyPreview(tracks: Track[], preview: Preview | null): Track[] 
       return next
     case 'copy':
       preview.copies.forEach((c, i) => {
-        next = upsertClip(next, { ...c.clip, id: GHOST_BASE - i, track_id: c.trackId })
+        next = upsertClip(next, { pitch_semitones: 0, ...c.clip, id: GHOST_BASE - i, track_id: c.trackId })
       })
       return next
     case 'trim':

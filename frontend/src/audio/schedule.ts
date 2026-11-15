@@ -16,22 +16,37 @@ export interface ScheduledClip {
   offset: number
   /** 원본 기준 몇 초 분량을 (재생 속도가 다르면 실제 재생 시간은 duration / rate) */
   duration: number
-  /** 재생 속도. 1이면 그대로 */
+  /** 재생 속도. 1이면 그대로 (resample 모드에서 피치도 같이 바뀜) */
   rate: number
+  /** 타임 스트레치 배율 (stretch 모드). 1이 아니면 피치는 그대로 두고 길이를 늘인 버퍼를 쓴다 */
+  scale: number
 }
 
 type StemFields = Pick<Stem, 'id' | 'sample_rate' | 'bpm'>
 
+type ClipMode = Pick<Clip, 'stretch_mode'> & { pitch_semitones?: number }
+
+/** 반음 → 주파수 배율 (+12 = 2배) */
+export const pitchRatio = (clip: { pitch_semitones?: number }) => 2 ** ((clip.pitch_semitones ?? 0) / 12)
+
 /**
- * 클립의 재생 속도.
- * - none: 1
- * - resample: 프로젝트 BPM / 스템 BPM (속도와 피치가 같이 바뀜)
- * - stretch: 피치 유지 타임스트레치는 아직 없어서, 지금은 resample과 같은 속도로 튼다
- *   (길이는 맞고 피치만 같이 바뀜). 타임스트레치 단계에서 교체할 자리.
+ * 클립의 재생 속도 (= 피치 배율).
+ * - resample: 프로젝트 BPM / 스템 BPM (테이프처럼 속도와 피치가 같이 바뀜)
+ * - 피치: 반음만큼 더 빠르게/느리게. 길이는 clipStretch가 그만큼 미리 늘여 둬서 그대로 유지된다
  */
-export function clipRate(clip: Pick<Clip, 'stretch_mode'>, stem: Pick<Stem, 'bpm'>, projectBpm: number) {
-  if (clip.stretch_mode === 'none' || stem.bpm === null) return 1
-  return projectBpm / stem.bpm
+export function clipRate(clip: ClipMode, stem: Pick<Stem, 'bpm'>, projectBpm: number) {
+  const tempo = clip.stretch_mode === 'resample' && stem.bpm !== null ? projectBpm / stem.bpm : 1
+  return tempo * pitchRatio(clip)
+}
+
+/**
+ * 버퍼를 피치 그대로 몇 배 길이로 늘여 둘지.
+ * - stretch 모드: 스템 BPM / 프로젝트 BPM
+ * - 피치: 피치 배율만큼 늘여 두고, 그만큼 빠르게 재생 → 길이는 원래대로, 높이만 바뀜
+ */
+export function clipStretch(clip: ClipMode, stem: Pick<Stem, 'bpm'>, projectBpm: number) {
+  const tempo = clip.stretch_mode === 'stretch' && stem.bpm !== null ? stem.bpm / projectBpm : 1
+  return tempo * pitchRatio(clip)
 }
 
 const MIN_DURATION = 1e-6
@@ -55,7 +70,8 @@ export function planPlayback(
       if (end <= from) continue // 이미 지나간 클립
 
       const rate = clipRate(clip, stem, bpm)
-      const skipped = Math.max(0, from - start) * rate // 클립 중간부터 틀 때 건너뛸 원본 시간
+      const scale = clipStretch(clip, stem, bpm)
+      const skipped = (Math.max(0, from - start) * rate) / scale // 클립 중간부터 틀 때 건너뛸 원본 시간
       const duration = clip.length_frames / stem.sample_rate - skipped
       if (duration <= MIN_DURATION) continue
 
@@ -67,6 +83,7 @@ export function planPlayback(
         offset: clip.offset_frames / stem.sample_rate + skipped,
         duration,
         rate,
+        scale,
       })
     }
   }

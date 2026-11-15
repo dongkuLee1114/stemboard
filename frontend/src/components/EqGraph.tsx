@@ -14,7 +14,7 @@ import {
 } from '../audio/effectSpecs'
 
 const WIDTH = 420
-const HEIGHT = 140
+const HEIGHT = 180
 const MIN_HZ = EQ_FREQ.min
 const MAX_HZ = EQ_FREQ.max
 /** 화면 위아래 끝의 dB (밴드 게인 한계 ±18보다 조금 넉넉하게) */

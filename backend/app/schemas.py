@@ -118,6 +118,11 @@ class ClipOut(BaseModel):
     offset_frames: int
     length_frames: int
     stretch_mode: StretchModeName
+    pitch_semitones: float
+
+
+# 피치 범위 (반음). 두 옥타브 위아래
+PITCH_LIMIT = 24
 
 
 class ClipCreate(BaseModel):
@@ -127,6 +132,7 @@ class ClipCreate(BaseModel):
     # 안 보내면 offset부터 스템 끝까지
     length_frames: int | None = Field(default=None, gt=0)
     stretch_mode: StretchModeName = "none"
+    pitch_semitones: float = Field(default=0, ge=-PITCH_LIMIT, le=PITCH_LIMIT)
 
 
 class ClipUpdate(BaseModel):
@@ -137,6 +143,7 @@ class ClipUpdate(BaseModel):
     offset_frames: int | None = Field(default=None, ge=0)
     length_frames: int | None = Field(default=None, gt=0)
     stretch_mode: StretchModeName | None = None
+    pitch_semitones: float | None = Field(default=None, ge=-PITCH_LIMIT, le=PITCH_LIMIT)
 
 
 class ClipBatchCreate(ClipCreate):

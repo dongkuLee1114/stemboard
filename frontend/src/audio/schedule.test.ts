@@ -16,6 +16,7 @@ function clip(id: number, stemId: number, start: number, extra: Partial<Clip> = 
   return {
     id,
     track_id: 1,
+    pitch_semitones: 0,
     stem_id: stemId,
     start_tick: start,
     offset_frames: 0,
@@ -64,13 +65,48 @@ describe('재생 계획', () => {
     expect(plan[0]).toMatchObject({ when: 0, offset: 1, duration: 1, rate: 2 })
   })
 
-  it('원본 남은 길이 / 속도 = 타임라인에서 남은 시간 (항상 일치)', () => {
-    for (const mode of ['none', 'resample', 'stretch'] as const) {
+  it('stretch: 속도는 그대로(피치 유지), 원본 2초를 0.5배 길이로 → 실제 1초', () => {
+    const [p] = planPlayback(tracksOf(clip(1, 2, 0, { stretch_mode: 'stretch' })), stems, BPM, 0)
+    expect(p).toMatchObject({ rate: 1, scale: 0.5, offset: 0, duration: 2 })
+  })
+
+  it('stretch 클립 중간부터: 타임라인 0.5초 = 원본 1초 지점', () => {
+    const [p] = planPlayback(tracksOf(clip(1, 2, 0, { stretch_mode: 'stretch' })), stems, BPM, PPQ)
+    expect(p).toMatchObject({ when: 0, offset: 1, duration: 1, rate: 1, scale: 0.5 })
+  })
+
+  it('피치 +12: 버퍼를 2배로 늘이고 2배속 → 길이 그대로, 한 옥타브 위', () => {
+    const [p] = planPlayback(tracksOf(clip(1, 1, 0, { pitch_semitones: 12 })), stems, BPM, 0)
+    expect(p).toMatchObject({ rate: 2, scale: 2, offset: 0, duration: 2 })
+    expect((p.duration * p.scale) / p.rate).toBe(2) // 타임라인에서 2초 그대로
+  })
+
+  it('피치 −12 + resample: 템포 배율과 피치 배율이 곱해진다', () => {
+    const [p] = planPlayback(tracksOf(clip(1, 2, 0, { stretch_mode: 'resample', pitch_semitones: -12 })), stems, BPM, 0)
+    expect(p.rate).toBeCloseTo(2 * 0.5) // 템포 2배 × 피치 반
+    expect(p.scale).toBeCloseTo(0.5)
+  })
+
+  it('피치 +7 + stretch: 버퍼 배율 = 템포(0.5) × 피치(1.498)', () => {
+    const [p] = planPlayback(tracksOf(clip(1, 2, 0, { stretch_mode: 'stretch', pitch_semitones: 7 })), stems, BPM, 0)
+    expect(p.rate).toBeCloseTo(2 ** (7 / 12))
+    expect(p.scale).toBeCloseTo(0.5 * 2 ** (7 / 12))
+  })
+
+  it('원본 남은 길이 / 속도 = 타임라인에서 남은 시간 (항상 일치, 피치와 상관없이)', () => {
+    for (const [mode, pitch] of [
+      ['none', 0],
+      ['resample', 0],
+      ['stretch', 0],
+      ['none', 5],
+      ['resample', -3],
+      ['stretch', 12],
+    ] as const) {
       for (const from of [0, 100, 777, PPQ, 1500]) {
-        const [p] = planPlayback(tracksOf(clip(1, 2, 0, { stretch_mode: mode })), stems, BPM, from)
+        const [p] = planPlayback(tracksOf(clip(1, 2, 0, { stretch_mode: mode, pitch_semitones: pitch })), stems, BPM, from)
         const clipEnd = mode === 'none' ? 2 : 1 // 초
         const playheadSec = (from / PPQ) * 0.5
-        expect(p.duration / p.rate).toBeCloseTo(clipEnd - playheadSec, 9)
+        expect((p.duration * p.scale) / p.rate).toBeCloseTo(clipEnd - playheadSec, 9)
       }
     }
   })

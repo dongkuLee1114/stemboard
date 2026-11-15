@@ -8,7 +8,8 @@ import { ENVELOPE_PROCESSOR } from './envelope'
 import envelopeWorkletUrl from './envelope.worklet.ts?worker&url'
 import spacerWorkletUrl from './virtualSpacer.worklet.ts?worker&url'
 import { planRingMod, rectifierCurve, type RingModSettings } from './ringMod'
-import { dbToGain, planPlayback, trackGain, type ScheduledClip } from './schedule'
+import { clipStretch, dbToGain, planPlayback, trackGain, type ScheduledClip } from './schedule'
+import { stretchBuffer } from './stretchClient'
 
 interface TrackNodes {
   /** 클립 소리가 들어오는 입구 */
@@ -73,6 +74,8 @@ export class AudioEngine {
   private ctx: AudioContext | null = null
   private master: GainNode | null = null
   private buffers = new Map<number, Promise<AudioBuffer>>()
+  /** 타임 스트레치한 버퍼 (스템 id와 배율마다). 지금 배치에 필요한 것만 남긴다 */
+  private stretched = new Map<string, Promise<AudioBuffer>>()
   private trackNodes = new Map<number, TrackNodes>()
   private sources: AudioBufferSourceNode[] = []
 
@@ -99,11 +102,23 @@ export class AudioEngine {
   /** 이펙트 때문에 전체 소리가 늦어지는 시간 (초). 재생 위치 표시를 그만큼 늦춘다 */
   private latency = 0
 
+  /** 값을 바꿀 때 부드럽게 넘어가는 시간 (초). 내보내기(오프라인)는 처음부터 정확한 값이어야 해서 0 */
+  private smoothing = SMOOTHING
+
   /** createContext: 테스트에서 소리 없는 오프라인 오디오 시계로 바꿔 끼울 때 */
   private createContext: () => AudioContext
+  /** 내보내기용 엔진이면 재생 엔진. 샘플레이트가 같으면 이미 풀어 둔 스템을 빌려 쓴다 */
+  private donor: AudioEngine | null
 
-  constructor(createContext = () => new AudioContext({ latencyHint: 'interactive' })) {
+  constructor(createContext = () => new AudioContext({ latencyHint: 'interactive' }), donor: AudioEngine | null = null) {
     this.createContext = createContext
+    this.donor = donor
+  }
+
+  /** 재생 엔진의 버퍼를 그대로 쓸 수 있는지 (샘플레이트가 같아야 다시 변환하지 않는다) */
+  private sameRateDonor(): AudioEngine | null {
+    const d = this.donor
+    return d?.ctx && d.ctx.sampleRate === this.context().sampleRate ? d : null
   }
 
   /** 오디오 시계. 브라우저 정책상 사용자 조작(클릭·키) 안에서 처음 만들어야 소리가 난다 */
@@ -176,6 +191,8 @@ export class AudioEngine {
 
   /** 스템 오디오를 받아서 디코딩 (스템마다 한 번만) */
   load(stemId: number): Promise<AudioBuffer> {
+    const donor = this.sameRateDonor()
+    if (donor) return donor.load(stemId)
     let p = this.buffers.get(stemId)
     if (!p) {
       const ctx = this.context()
@@ -192,6 +209,7 @@ export class AudioEngine {
   forget(stemIds: Iterable<number>) {
     const ids = [...stemIds]
     for (const id of ids) this.buffers.delete(id)
+    for (const key of this.stretched.keys()) if (ids.includes(stemOfKey(key))) this.stretched.delete(key)
     forgetLocal(ids)
   }
 
@@ -219,7 +237,7 @@ export class AudioEngine {
     await ctx.resume()
     await this.envelopeReady
 
-    const buffers = await this.loadAll(tracks)
+    const buffers = await this.loadAll(tracks, stems, bpm)
     if (token !== this.playToken) return false // 기다리는 동안 정지/다른 재생 요청이 왔음
 
     this.start(tracks, stems, bpm, fromTick, buffers)
@@ -233,9 +251,23 @@ export class AudioEngine {
   async reschedule(tracks: Track[], stems: Stem[], bpm: number) {
     if (!this.playing) return
     const token = ++this.playToken
-    const buffers = await this.loadAll(tracks)
+    const buffers = await this.loadAll(tracks, stems, bpm)
     if (token !== this.playToken || !this.playing) return
     this.start(tracks, stems, bpm, null, buffers)
+  }
+
+  /**
+   * 내보내기(오프라인 렌더)용: 믹스 설정을 정확한 값으로 맞추고, 곡 처음(0초)부터 모든 클립을 예약한다.
+   * 이펙트 때문에 소리가 늦어지는 시간(초)을 돌려준다 (렌더 결과 앞에서 그만큼 잘라낸다)
+   */
+  async scheduleAll(tracks: Track[], stems: Stem[], bpm: number, mix: MixOptions): Promise<number> {
+    this.smoothing = 0
+    this.options = mix
+    await this.whenReady()
+    this.syncTracks(tracks)
+    const buffers = await this.loadAll(tracks, stems, bpm)
+    this.start(tracks, stems, bpm, 0, buffers, 0)
+    return this.latency
   }
 
   /** 정지. 재생 위치는 호출한 쪽이 정한다 (FL처럼 시작 위치로 돌아감) */
@@ -253,7 +285,7 @@ export class AudioEngine {
   setMix(tracks: Track[], options: MixOptions) {
     this.options = options
     if (!this.ctx) return
-    this.master!.gain.setTargetAtTime(dbToGain(options.masterDb), this.ctx.currentTime, SMOOTHING)
+    this.master!.gain.setTargetAtTime(dbToGain(options.masterDb), this.ctx.currentTime, this.smoothing)
     this.syncTracks(tracks)
   }
 
@@ -301,12 +333,43 @@ export class AudioEngine {
 
   // ---------- 내부 ----------
 
-  /** 클립에 쓰인 스템을 전부 받아서 디코딩 */
-  private async loadAll(tracks: Track[]) {
-    const ids = new Set(tracks.flatMap((t) => t.clips.map((c) => c.stem_id)))
-    const buffers = new Map<number, AudioBuffer>()
-    await Promise.all([...ids].map(async (id) => buffers.set(id, await this.load(id))))
+  /**
+   * 클립에 쓰인 스템을 전부 받아서 디코딩. stretch 모드 클립은 늘인 버퍼까지 만든다.
+   * 결과 키는 bufferKey(스템 id, 배율)
+   */
+  async loadAll(tracks: Track[], stems: Pick<Stem, 'id' | 'bpm'>[], bpm: number) {
+    const stemById = new Map(stems.map((s) => [s.id, s]))
+    const needed = new Map<string, { stemId: number; scale: number }>()
+    for (const t of tracks)
+      for (const c of t.clips) {
+        const stem = stemById.get(c.stem_id)
+        const scale = stem ? clipStretch(c, stem, bpm) : 1
+        needed.set(bufferKey(c.stem_id, scale), { stemId: c.stem_id, scale })
+      }
+    // 지금 배치에 안 쓰는 늘인 버퍼는 버린다 (5분 스테레오 하나가 100MB 넘게 차지)
+    for (const key of this.stretched.keys()) if (!needed.has(key)) this.stretched.delete(key)
+
+    const buffers = new Map<string, AudioBuffer>()
+    await Promise.all(
+      [...needed].map(async ([key, { stemId, scale }]) => buffers.set(key, await this.stretchedBuffer(stemId, scale))),
+    )
     return buffers
+  }
+
+  /** 스템 버퍼를 scale배 길이로 (피치 유지). 1이면 원본 그대로 */
+  stretchedBuffer(stemId: number, scale: number): Promise<AudioBuffer> {
+    if (scale === 1) return this.load(stemId)
+    const donor = this.sameRateDonor()
+    if (donor) return donor.stretchedBuffer(stemId, scale)
+    const key = bufferKey(stemId, scale)
+    let p = this.stretched.get(key)
+    if (!p) {
+      const ctx = this.context()
+      p = this.load(stemId).then((buffer) => stretchBuffer(ctx, buffer, scale))
+      p.catch(() => this.stretched.delete(key))
+      this.stretched.set(key, p)
+    }
+    return p
   }
 
   /**
@@ -318,17 +381,18 @@ export class AudioEngine {
     stems: Stem[],
     bpm: number,
     fromTick: number | null,
-    buffers: Map<number, AudioBuffer>,
+    buffers: Map<string, AudioBuffer>,
+    startAt?: number,
   ) {
     const ctx = this.ctx!
-    const t0 = ctx.currentTime + START_DELAY
+    const t0 = startAt ?? ctx.currentTime + START_DELAY
     const from = fromTick ?? this.startTick + secondsToTicks(t0 - this.startCtxTime, this.bpm)
 
     this.stopSources(t0)
     this.syncTracks(tracks)
     const plan = planPlayback(tracks, new Map(stems.map((s) => [s.id, s])), bpm, from)
     this.sources = plan.flatMap((p) => {
-      const buffer = buffers.get(p.stemId)
+      const buffer = buffers.get(bufferKey(p.stemId, p.scale))
       return buffer ? [this.schedule(ctx, p, buffer, t0)] : []
     })
 
@@ -344,8 +408,8 @@ export class AudioEngine {
     src.playbackRate.value = p.rate
     src.connect(this.trackNodes.get(p.trackId)!.input)
     src.onended = () => src.disconnect() // 다 재생됐거나 멈춘 소스는 그래프에서 뗀다
-    // start(언제, 원본 몇 초부터, 원본 몇 초 분량)
-    src.start(t0 + p.when, p.offset, p.duration)
+    // start(언제, 버퍼 몇 초부터, 버퍼 몇 초 분량). 늘인 버퍼는 원본 시간 × 배율 위치
+    src.start(t0 + p.when, p.offset * p.scale, p.duration * p.scale)
     return src
   }
 
@@ -400,8 +464,8 @@ export class AudioEngine {
         }
         this.trackNodes.set(track.id, nodes)
       } else {
-        nodes.gain.gain.setTargetAtTime(volume, ctx.currentTime, SMOOTHING)
-        nodes.pan.pan.setTargetAtTime(track.pan, ctx.currentTime, SMOOTHING)
+        nodes.gain.gain.setTargetAtTime(volume, ctx.currentTime, this.smoothing)
+        nodes.pan.pan.setTargetAtTime(track.pan, ctx.currentTime, this.smoothing)
       }
       this.syncEffects(nodes, track)
     }
@@ -469,15 +533,15 @@ export class AudioEngine {
     const now = ctx.currentTime
     const plan = planRingMod(tracks, this.options.ringMod, this.options.proFeatures)
 
-    this.modDrive!.gain.setTargetAtTime(plan.drive, now, SMOOTHING)
-    this.modOut!.gain.setTargetAtTime(-plan.depth, now, SMOOTHING)
-    this.modLpf!.frequency.setTargetAtTime(Math.min(plan.lpfHz, ctx.sampleRate * 0.49), now, SMOOTHING)
+    this.modDrive!.gain.setTargetAtTime(plan.drive, now, this.smoothing)
+    this.modOut!.gain.setTargetAtTime(-plan.depth, now, this.smoothing)
+    this.modLpf!.frequency.setTargetAtTime(Math.min(plan.lpfHz, ctx.sampleRate * 0.49), now, this.smoothing)
     this.applyEnvelope()
 
     for (const [id, nodes] of this.trackNodes) {
       const rm = plan.tracks.get(id)
       if (!rm) continue
-      nodes.scSend.gain.setTargetAtTime(rm.send ? 1 : 0, now, SMOOTHING)
+      nodes.scSend.gain.setTargetAtTime(rm.send ? 1 : 0, now, this.smoothing)
       if (rm.affected && !nodes.rmConnected) {
         this.modOut!.connect(nodes.rmGain.gain)
         nodes.rmConnected = true
@@ -495,6 +559,10 @@ export class AudioEngine {
     this.envelope.parameters.get('release')!.setValueAtTime(releaseMs / 1000, this.ctx.currentTime)
   }
 }
+
+/** 버퍼 묶음의 키: 스템 id + 늘인 배율 (1이면 원본) */
+export const bufferKey = (stemId: number, scale: number) => `${stemId}@${scale}`
+const stemOfKey = (key: string) => Number(key.split('@')[0])
 
 /**
  * 스템 오디오 받기: 배포 서버에선 R2에서 바로(빠르고 브라우저 캐시됨).

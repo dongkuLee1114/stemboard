@@ -6,7 +6,8 @@ import { clipLengthTicks, snap, ticksToSeconds, timeScale } from './time'
  * 서버 저장이나 화면 갱신은 이 결과를 받아서 다른 곳에서 한다.
  */
 
-type ClipFields = Pick<Clip, 'stem_id' | 'start_tick' | 'offset_frames' | 'length_frames' | 'stretch_mode'>
+type ClipFields = Pick<Clip, 'stem_id' | 'start_tick' | 'offset_frames' | 'length_frames' | 'stretch_mode'> &
+  Partial<Pick<Clip, 'pitch_semitones'>>
 type StemFields = Pick<Stem, 'sample_rate' | 'bpm' | 'frames'>
 
 /** 부동소수점 오차 허용치 (틱). 1마디 끝이 3840.0000001처럼 나와도 다음 칸으로 넘어가지 않게 */
@@ -62,6 +63,7 @@ export function splitClip(
     right: {
       stem_id: clip.stem_id,
       stretch_mode: clip.stretch_mode,
+      pitch_semitones: clip.pitch_semitones ?? 0,
       start_tick: at,
       offset_frames: clip.offset_frames + leftFrames,
       length_frames: clip.length_frames - leftFrames,

@@ -53,6 +53,8 @@ export interface Clip {
   offset_frames: number
   length_frames: number
   stretch_mode: StretchMode
+  /** 피치 (반음, −24~24). 길이는 그대로 두고 높이만 바꾼다 */
+  pitch_semitones: number
 }
 
 export type EffectType = 'eq' | 'compressor' | 'delay' | 'reverb'
@@ -476,6 +478,10 @@ export const stemAudioUrl = (id: number) => `/api/stems/${id}/audio`
 export const stemAudioViaServerUrl = (id: number) => `/api/stems/${id}/audio?via=server`
 
 /** 스템 삭제. 이 스템을 쓰는 클립도 함께 지워진다 */
+/** 스템의 원래 BPM 입력·수정 (null이면 지우기). resample/stretch 클립이 템포를 맞추는 기준 */
+export const updateStem = (stemId: number, patch: { bpm: number | null }) =>
+  request<Stem>(`/api/stems/${stemId}`, { method: 'PATCH', ...json(patch) })
+
 export const deleteStem = (stemId: number) => request<void>(`/api/stems/${stemId}`, { method: 'DELETE' })
 
 export interface StemsDeleted {
@@ -535,13 +541,13 @@ export const updateTrackStates = (
 ) => request<Track[]>(`/api/projects/${projectId}/tracks`, { method: 'PATCH', ...json(changes) })
 
 export type NewClip = Pick<Clip, 'stem_id' | 'start_tick'> &
-  Partial<Pick<Clip, 'offset_frames' | 'length_frames' | 'stretch_mode'>>
+  Partial<Pick<Clip, 'offset_frames' | 'length_frames' | 'stretch_mode' | 'pitch_semitones'>>
 
 export const createClip = (trackId: number, body: NewClip) =>
   request<Clip>(`/api/tracks/${trackId}/clips`, { method: 'POST', ...json(body) })
 
 export type ClipPatch = Partial<
-  Pick<Clip, 'track_id' | 'start_tick' | 'offset_frames' | 'length_frames' | 'stretch_mode'>
+  Pick<Clip, 'track_id' | 'start_tick' | 'offset_frames' | 'length_frames' | 'stretch_mode' | 'pitch_semitones'>
 >
 
 export const updateClip = (clipId: number, patch: ClipPatch) =>

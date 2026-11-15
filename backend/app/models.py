@@ -178,6 +178,9 @@ class Clip(Base):
         CheckConstraint(
             "stretch_mode IN ('none', 'resample', 'stretch')", name="ck_clips_stretch_mode"
         ),
+        CheckConstraint(
+            "pitch_semitones BETWEEN -24 AND 24", name="ck_clips_pitch_semitones"
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -188,6 +191,8 @@ class Clip(Base):
     offset_frames: Mapped[int] = mapped_column(BigInteger, default=0)
     length_frames: Mapped[int] = mapped_column(BigInteger)
     stretch_mode: Mapped[str] = mapped_column(String(16), default=StretchMode.NONE.value)
+    # 피치 (반음). 길이는 그대로 두고 높이만 바꾼다. 템포 맞춤(resample/stretch)과 함께 쓸 수 있다
+    pitch_semitones: Mapped[float] = mapped_column(Float, default=0, server_default="0")
 
     track: Mapped[Track] = relationship(back_populates="clips")
     stem: Mapped[Stem] = relationship()

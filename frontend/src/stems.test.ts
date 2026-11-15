@@ -4,6 +4,7 @@ import { clipCountsByStem, withoutStems } from './stems'
 
 const clip = (id: number, stem_id: number): Clip => ({
   id,
+  pitch_semitones: 0,
   track_id: 1,
   stem_id,
   start_tick: 0,

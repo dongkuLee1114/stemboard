@@ -157,6 +157,7 @@ def validate_new_clip(track: Track, body: ClipCreate, db: Session) -> dict:
         offset_frames=body.offset_frames,
         length_frames=length,
         stretch_mode=body.stretch_mode,
+        pitch_semitones=body.pitch_semitones,
     )
 
 

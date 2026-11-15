@@ -4,6 +4,7 @@ import { stemHue } from '../timeline/draw'
 import { STEM_DRAG_TYPE } from './Playlist'
 import { formatBitDepth, formatDuration, formatSampleRate } from '../format'
 import { TrashIcon } from './icons'
+import { guessBpm, parseBpmInput } from '../stemBpm'
 
 interface Props {
   projectId: number
@@ -17,6 +18,8 @@ interface Props {
   onDelete: (stem: Stem) => void
   /** 전체 삭제. withTracks면 트랙도 지운다 */
   onDeleteAll: (withTracks: boolean) => void
+  /** 스템의 원래 BPM (null이면 지우기) */
+  onBpmChange: (stem: Stem, bpm: number | null) => void
 }
 
 /** 휴지통을 한 번 누르면 '삭제' 확인 상태가 되고, 이 시간 안에 한 번 더 눌러야 지워진다 */
@@ -26,7 +29,17 @@ type Pending =
   | { key: number; file: File; status: 'uploading'; progress?: UploadProgress }
   | { key: number; file: File; status: 'error'; message: string }
 
-export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace, clipCounts, onDelete, onDeleteAll }: Props) {
+export function StemBrowser({
+  projectId,
+  stems,
+  plan,
+  onUploaded,
+  onPlace,
+  clipCounts,
+  onDelete,
+  onDeleteAll,
+  onBpmChange,
+}: Props) {
   const [pending, setPending] = useState<Pending[]>([])
   const [dragging, setDragging] = useState(false)
   const nextKey = useRef(0)
@@ -198,8 +211,7 @@ export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace, clipC
             </div>
             <div className="stem-meta">
               {formatSampleRate(stem.sample_rate)} · {formatBitDepth(stem.subtype)} ·{' '}
-              {formatDuration(stem.duration_sec)}
-              {stem.bpm !== null && ` · ${stem.bpm} BPM`}
+              {formatDuration(stem.duration_sec)} · <StemBpmField stem={stem} onChange={(bpm) => onBpmChange(stem, bpm)} />
             </div>
             <audio controls preload="none" src={stemAudioUrl(stem.id)} />
           </li>
@@ -207,6 +219,57 @@ export function StemBrowser({ projectId, stems, plan, onUploaded, onPlace, clipC
       </ul>
       {stems.length === 0 && pending.length === 0 && <p className="empty">아직 스템이 없어요</p>}
     </aside>
+  )
+}
+
+/**
+ * 스템의 원래 BPM. 누르면 입력칸이 된다 (Enter/바깥 클릭 저장, Esc 취소, 비우면 지우기).
+ * 템포 맞춤(리샘플·스트레치)은 이 값을 기준으로 프로젝트 BPM에 맞춘다
+ */
+function StemBpmField({ stem, onChange }: { stem: Stem; onChange: (bpm: number | null) => void }) {
+  const [editing, setEditing] = useState(false)
+  const [text, setText] = useState('')
+  const guess = stem.bpm === null ? guessBpm(stem.original_filename) : null
+
+  if (!editing) {
+    return (
+      <button
+        className={`stem-bpm ${stem.bpm === null ? 'unset' : ''}`}
+        onClick={() => {
+          setText(stem.bpm === null ? '' : String(stem.bpm))
+          setEditing(true)
+        }}
+        title="이 스템의 원래 BPM (템포 맞춤의 기준). 눌러서 입력"
+      >
+        {stem.bpm === null ? 'BPM?' : `${stem.bpm} BPM`}
+      </button>
+    )
+  }
+
+  // Enter·바깥 클릭·Esc가 겹쳐 두 번 처리되지 않게
+  const finish = (value: string | null) => {
+    if (!editing) return
+    setEditing(false)
+    if (value === null) return // 취소
+    const bpm = parseBpmInput(value)
+    if (bpm !== undefined && bpm !== stem.bpm) onChange(bpm)
+  }
+  return (
+    <input
+      className="stem-bpm-input"
+      autoFocus
+      inputMode="decimal"
+      value={text}
+      placeholder={guess ? String(guess.bpm) : 'BPM'}
+      aria-label={`${stem.original_filename} 원래 BPM`}
+      onChange={(e) => setText(e.target.value)}
+      onFocus={(e) => e.target.select()}
+      onBlur={() => finish(text)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') finish(text.trim() === '' && guess ? String(guess.bpm) : text) // 비워 두면 제안값
+        else if (e.key === 'Escape') finish(null)
+      }}
+    />
   )
 }
 

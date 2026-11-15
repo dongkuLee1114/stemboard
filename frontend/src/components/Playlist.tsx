@@ -18,13 +18,15 @@ import {
   type MemoPatch,
   type Peaks,
   type Stem,
+  type StretchMode,
   type Track,
   type TrackPatch,
 } from '../api'
 import { trackGain } from '../audio/schedule'
 import { soloTrack, toggleLock, toggleTrack, type StateChange } from '../timeline/trackState'
-import { drawPlaylist, readTheme } from '../timeline/draw'
+import { drawPlaylist, formatPitch, readTheme } from '../timeline/draw'
 import { TrackHeader } from './TrackHeader'
+import { UndoIcon } from './icons'
 import { memoAt, type TargetSetting } from '../memos'
 import { StickyLayer, type StickyDraft } from './StickyLayer'
 import { clipEndTick, splitClip } from '../timeline/edit'
@@ -65,6 +67,11 @@ interface Props {
   onAddTrack: () => void
   /** 클립 편집은 전부 이걸로: 여러 개를 한 번에 만들기·바꾸기·지우기 (전부 되거나 전부 안 되거나) */
   onClipBatch: (batch: Partial<ClipBatchInput>) => void
+  /** 클립 편집 되돌리기 · 다시 하기 (Ctrl+Z / Ctrl+Shift+Z) */
+  canUndo: boolean
+  canRedo: boolean
+  onUndo: () => void
+  onRedo: () => void
   /** 컴퓨터의 오디오 파일들을 끌어다 놓음 → 파일마다 새 트랙 */
   onDropFiles: (files: File[], tick: number) => void
   /** 왼쪽 목록의 스템을 끌어다 놓음. trackIndex가 null이면 새 트랙 */
@@ -106,7 +113,7 @@ interface Props {
 }
 
 const HINT =
-  '빈 곳 더블클릭: 메모 붙이기 · Ctrl+드래그 범위 선택 · Ctrl+C/X/V · Delete 선택 삭제 · 우클릭 하나 삭제 · Shift+드래그 복제 · Alt+휠 세로 줌'
+  '빈 곳 더블클릭: 메모 붙이기 · Ctrl+드래그 범위 선택 · Ctrl+Z 되돌리기 · Ctrl+C/X/V · Delete 선택 삭제 · 우클릭 하나 삭제 · Shift+드래그 복제 · Alt+휠 세로 줌'
 
 /** 왼쪽 스템 목록에서 끌어올 때 쓰는 데이터 형식 */
 export const STEM_DRAG_TYPE = 'application/x-webdaw-stem'
@@ -185,6 +192,10 @@ export function Playlist(props: Props) {
     [tracks],
   )
   const snapTicks = gridTicks(grid, tempo)
+  const selectedClips = useMemo(
+    () => locate(tracks, selected).flatMap((i) => (i.clip.id > 0 ? [i.clip] : [])),
+    [tracks, selected],
+  )
 
   // 드래그 중이면 미리보기를 반영한 모습을 그린다
   const displayTracks = useMemo(() => applyPreview(tracks, preview), [tracks, preview])
@@ -735,6 +746,14 @@ export function Playlist(props: Props) {
     <section className="playlist">
       <div className="playlist-toolbar">
         <button onClick={props.onAddTrack}>+ 트랙</button>
+        <div className="history-buttons">
+          <button onClick={props.onUndo} disabled={!props.canUndo} aria-label="되돌리기" title="되돌리기 (Ctrl+Z)">
+            <UndoIcon />
+          </button>
+          <button onClick={props.onRedo} disabled={!props.canRedo} aria-label="다시 하기" title="다시 하기 (Ctrl+Shift+Z)">
+            <UndoIcon redo />
+          </button>
+        </div>
         <div className="tools" role="radiogroup" aria-label="도구">
           <button role="radio" aria-checked={tool === 'select'} className={tool === 'select' ? 'active' : ''} onClick={() => setTool('select')}>
             선택
@@ -743,6 +762,29 @@ export function Playlist(props: Props) {
             자르기 (C)
           </button>
         </div>
+        {selectedClips.length > 0 && (
+          <StretchModeSelect
+            modes={selectedClips.map((c) => c.stretch_mode)}
+            missingBpm={selectedClips.some((c) => stemsById.get(c.stem_id)?.bpm == null)}
+            onChange={(mode) =>
+              props.onClipBatch({
+                update: selectedClips.filter((c) => c.stretch_mode !== mode).map((c) => ({ id: c.id, stretch_mode: mode })),
+              })
+            }
+          />
+        )}
+        {selectedClips.length > 0 && (
+          <PitchControl
+            values={selectedClips.map((c) => c.pitch_semitones ?? 0)}
+            onChange={(pitch) =>
+              props.onClipBatch({
+                update: selectedClips
+                  .filter((c) => c.pitch_semitones !== pitch(c.pitch_semitones ?? 0))
+                  .map((c) => ({ id: c.id, pitch_semitones: pitch(c.pitch_semitones ?? 0) })),
+              })
+            }
+          />
+        )}
         <label>
           스냅
           <select value={grid} onChange={(e) => props.onGridChange(e.target.value as Grid)}>
@@ -879,5 +921,76 @@ export function Playlist(props: Props) {
         </div>
       </div>
     </section>
+  )
+}
+
+const STRETCH_LABELS: Record<StretchMode, string> = {
+  none: '끔',
+  resample: '리샘플',
+  stretch: '스트레치',
+}
+
+/** 선택한 클립들의 템포 맞춤 방식. 스템 BPM이 없는 클립이 섞여 있으면 '끔'만 고를 수 있다 */
+function StretchModeSelect({
+  modes,
+  missingBpm,
+  onChange,
+}: {
+  modes: StretchMode[]
+  missingBpm: boolean
+  onChange: (mode: StretchMode) => void
+}) {
+  const common = modes.every((m) => m === modes[0]) ? modes[0] : null
+  return (
+    <label
+      className="stretch-mode"
+      title={
+        missingBpm
+          ? '선택한 클립 중 원래 BPM이 없는 스템이 있어요. 왼쪽 스템 목록에서 BPM을 먼저 입력하세요'
+          : '선택한 클립을 프로젝트 BPM에 맞추는 방식 (스템의 원래 BPM 기준) · 리샘플: 피치도 같이 바뀜 · 스트레치: 피치 유지'
+      }
+    >
+      템포 맞춤
+      <select value={common ?? ''} onChange={(e) => onChange(e.target.value as StretchMode)}>
+        {common === null && (
+          <option value="" disabled>
+            여러 가지
+          </option>
+        )}
+        {(Object.keys(STRETCH_LABELS) as StretchMode[]).map((mode) => (
+          <option key={mode} value={mode} disabled={mode !== 'none' && missingBpm}>
+            {STRETCH_LABELS[mode]}
+            {mode !== 'none' && missingBpm ? ' (BPM 필요)' : ''}
+          </option>
+        ))}
+      </select>
+    </label>
+  )
+}
+
+/** 피치 범위 (반음). 서버와 같은 값 */
+const PITCH_LIMIT = 24
+
+/**
+ * 선택한 클립들의 피치 (반음). − / + 는 모두 같이 반음씩, 가운데를 누르면 0으로.
+ * 여러 클립의 값이 다르면 각자 반음씩 움직인다
+ */
+function PitchControl({ values, onChange }: { values: number[]; onChange: (next: (current: number) => number) => void }) {
+  const common = values.every((v) => v === values[0]) ? values[0] : null
+  const clamp = (v: number) => Math.max(-PITCH_LIMIT, Math.min(PITCH_LIMIT, v))
+  const step = (delta: number) => (e: MouseEvent) => onChange((v) => clamp(Math.round(v) + delta * (e.shiftKey ? 12 : 1)))
+  return (
+    <div className="pitch-control" role="group" aria-label="피치 (반음)" title="피치 (반음). 길이는 그대로. Shift+누르기: 한 옥타브">
+      <span className="pitch-label">피치</span>
+      <button onClick={step(-1)} aria-label="반음 내리기" disabled={values.every((v) => v <= -PITCH_LIMIT)}>
+        −
+      </button>
+      <button className="pitch-value" onClick={() => onChange(() => 0)} title="눌러서 0으로">
+        {common === null ? '여러 값' : formatPitch(common)}
+      </button>
+      <button onClick={step(1)} aria-label="반음 올리기" disabled={values.every((v) => v >= PITCH_LIMIT)}>
+        +
+      </button>
+    </div>
   )
 }

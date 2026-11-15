@@ -167,7 +167,9 @@ export function drawPlaylist(ctx: CanvasRenderingContext2D, a: DrawArgs) {
       ctx.fillStyle = `hsl(${hue} 60% 28% / 0.9)`
       ctx.fillRect(x, top, w, 16)
       ctx.fillStyle = '#fff'
-      const badge = clip.stretch_mode === 'resample' ? ' [R]' : clip.stretch_mode === 'stretch' ? ' [S]' : ''
+      const badge =
+        (clip.stretch_mode === 'resample' ? ' [R]' : clip.stretch_mode === 'stretch' ? ' [S]' : '') +
+        (clip.pitch_semitones ? ` ${formatPitch(clip.pitch_semitones)}` : '')
       ctx.fillText(stem.original_filename + badge, Math.max(x, 0) + 5, top + 2)
       ctx.restore()
     }
@@ -334,4 +336,10 @@ function drawWaveform(
     const y2 = mid - mm[0] * half
     ctx.fillRect(clipX + col, y1, 1, Math.max(1, y2 - y1)) // 무음도 1px 선으로 보이게
   }
+}
+
+/** 피치 표시: +3, −12, +0.5 (반음) */
+export function formatPitch(semitones: number): string {
+  const v = Math.round(semitones * 100) / 100
+  return v > 0 ? `+${v}` : v < 0 ? `−${Math.abs(v)}` : '0'
 }

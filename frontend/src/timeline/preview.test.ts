@@ -4,6 +4,7 @@ import { applyPreview, findClip, isGhost, removeClip, upsertClip } from './previ
 
 const clip = (id: number, trackId: number, start: number): Clip => ({
   id,
+  pitch_semitones: 0,
   track_id: trackId,
   stem_id: 1,
   start_tick: start,

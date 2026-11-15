@@ -91,6 +91,7 @@ const fieldsOf = (c: Clip): ClipFields => ({
   offset_frames: c.offset_frames,
   length_frames: c.length_frames,
   stretch_mode: c.stretch_mode,
+  pitch_semitones: c.pitch_semitones,
 })
 
 /** Shift+드래그: 놓은 자리에 묶음 복사본. 제자리에 놓으면(이동량 0) 만들지 않는다 */
