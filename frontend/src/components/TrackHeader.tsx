@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react'
 import type { Track, TrackPatch } from '../api'
 import { LockIcon } from './icons'
 
@@ -24,6 +25,8 @@ interface Props {
   onToggleSidechain: () => void
   /** RM 버튼: 이 트랙이 링 모듈레이션을 받을지 */
   onToggleRingMod: () => void
+  /** 트랙 삭제 (클립·이펙트 포함) */
+  onDelete: () => void
 }
 
 const formatDb = (db: number) => (db <= -60 ? '-∞ dB' : `${db > 0 ? '+' : ''}${db.toFixed(1)} dB`)
@@ -44,15 +47,39 @@ export function TrackHeader({
   ringModActive,
   onToggleSidechain,
   onToggleRingMod,
+  onDelete,
 }: Props) {
+  // 트랙 이름을 누르면: 이름 바꾸기 · 삭제 (볼륨·팬 줄 자리에 잠깐 보인다)
+  const [menu, setMenu] = useState<'closed' | 'open' | 'rename' | 'confirm'>('closed')
+  const [name, setName] = useState(track.name)
+  const root = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (menu === 'closed') return
+    const close = (e: PointerEvent) => !root.current?.contains(e.target as Node) && setMenu('closed')
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setMenu('closed')
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [menu])
+  const rename = () => {
+    const next = name.trim().slice(0, 100)
+    if (next && next !== track.name) onChange({ name: next })
+    setMenu('closed')
+  }
+
   const proLock = effectsAllowed ? '' : ' (Pro 플랜 전용)'
   const on = !track.muted
   const fxCount = track.effects.length
   const fxActive = effectsAllowed && track.effects.some((e) => e.enabled)
   return (
     <div
+      ref={root}
       className={[
         'track-header',
+        menu !== 'closed' ? 'menu-open' : '',
         on ? '' : 'silent',
         height < 58 ? 'compact' : '', // 볼륨 줄 숨김
         height < 40 ? 'tiny' : '', // 이름만
@@ -78,9 +105,31 @@ export function TrackHeader({
             <LockIcon />
           </span>
         )}
-        <span className="track-name" title={track.name}>
-          {track.name}
-        </span>
+        {menu === 'rename' ? (
+          <input
+            className="track-name-input"
+            autoFocus
+            value={name}
+            maxLength={100}
+            aria-label="트랙 이름"
+            onChange={(e) => setName(e.target.value)}
+            onFocus={(e) => e.target.select()}
+            onBlur={rename}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') rename()
+            }}
+          />
+        ) : (
+          <button
+            className="track-name"
+            title={`${track.name} (눌러서 이름 바꾸기·삭제)`}
+            aria-expanded={menu !== 'closed'}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setMenu((m) => (m === 'closed' ? 'open' : 'closed'))}
+          >
+            {track.name}
+          </button>
+        )}
         <button
           className={`track-sc ${track.sidechain ? 'on' : ''}`}
           aria-pressed={track.sidechain}
@@ -122,6 +171,42 @@ export function TrackHeader({
           FX{fxCount > 0 && <sup>{fxCount}</sup>}
         </button>
       </div>
+      {(menu === 'open' || menu === 'confirm') && (
+        <div className="track-menu" role="menu" aria-label={`${track.name} 메뉴`}>
+          {menu === 'open' ? (
+            <>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setName(track.name)
+                  setMenu('rename')
+                }}
+              >
+                이름 바꾸기
+              </button>
+              <button role="menuitem" className="danger" onClick={() => setMenu('confirm')}>
+                트랙 삭제
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                role="menuitem"
+                className="danger-button"
+                onClick={() => {
+                  setMenu('closed')
+                  onDelete()
+                }}
+              >
+                {track.clips.length > 0 ? `클립 ${track.clips.length}개와 삭제` : '삭제'}
+              </button>
+              <button role="menuitem" onClick={() => setMenu('closed')}>
+                취소
+              </button>
+            </>
+          )}
+        </div>
+      )}
       <div className="track-controls">
         <input
           className="pan"

@@ -1,3 +1,4 @@
+import hashlib
 import secrets
 import time
 
@@ -10,10 +11,12 @@ from app.db import get_db
 from app.deps import get_plan, get_storage, require_pro_for
 from app.models import Memo, Project, ProjectMember, Stem, Track, User
 from app.permissions import can_access, is_owner
+from app.presence import presence
 from app.plans import Plan
 from app.schemas import (
     RING_MOD_FIELDS,
     JoinRequest,
+    LiveState,
     ProjectCreate,
     ProjectDetail,
     ProjectOut,
@@ -121,6 +124,39 @@ def leave_project(project_id: int, db: Session = Depends(get_db), user: User = D
 @router.get("/{project_id}", response_model=ProjectDetail)
 def read_project(project_id: int, db: Session = Depends(get_db)):
     return get_project_or_404(project_id, db)
+
+
+# ---------- 실시간 동기화 ----------
+
+
+def project_version(detail: ProjectDetail) -> str:
+    """프로젝트 전체 내용의 지문. 클립·트랙·이펙트·메모·스템·설정 중 무엇이든 바뀌면 달라진다"""
+    return hashlib.sha256(detail.model_dump_json().encode()).hexdigest()[:20]
+
+
+@router.get("/{project_id}/live", response_model=LiveState)
+def live(
+    project_id: int,
+    since: str | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """브라우저가 2초마다 부른다: '나 아직 보고 있어요' + '바뀐 게 있나요?'.
+    since(브라우저가 가진 지문)가 지금과 같으면 프로젝트는 빼고 보내서 가볍다"""
+    detail = ProjectDetail.model_validate(get_project_or_404(project_id, db))
+    version = project_version(detail)
+    viewers = presence.touch(project_id, user.id, user.display_name)
+    return LiveState(
+        version=version,
+        viewers=[{"user_id": v.user_id, "display_name": v.display_name} for v in viewers],
+        project=None if since == version else detail,
+    )
+
+
+@router.delete("/{project_id}/live", status_code=status.HTTP_204_NO_CONTENT)
+def leave_live(project_id: int, user: User = Depends(get_current_user)):
+    """프로젝트 화면을 떠남 (접속자 목록에서 바로 빠진다)"""
+    presence.leave(project_id, user.id)
 
 
 @router.patch("/{project_id}", response_model=ProjectOut)

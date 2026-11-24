@@ -341,6 +341,28 @@ export type ProjectPatch = Partial<
 >
 
 /** 링 모듈레이션 설정(rm_*)은 Pro 전용 (서버가 로그인한 계정의 플랜으로 확인) */
+// ---------- 실시간 동기화 ----------
+
+export interface Viewer {
+  user_id: number
+  display_name: string
+}
+
+/** 프로젝트 지문 + 지금 보는 사람들. since와 지문이 다르면 바뀐 프로젝트 전체도 온다 */
+export interface LiveState {
+  version: string
+  viewers: Viewer[]
+  project: ProjectDetail | null
+}
+
+export const getLive = (projectId: number, since: string | null) =>
+  request<LiveState>(`/api/projects/${projectId}/live${since ? `?since=${encodeURIComponent(since)}` : ''}`)
+
+/** 프로젝트 화면을 떠남 (페이지를 닫는 중에도 보내지도록 keepalive) */
+export function leaveLive(projectId: number) {
+  void fetch(`/api/projects/${projectId}/live`, { method: 'DELETE', keepalive: true }).catch(() => {})
+}
+
 export const updateProject = (id: number, patch: ProjectPatch) =>
   request<Project>(`/api/projects/${id}`, {
     method: 'PATCH',
@@ -535,6 +557,9 @@ export const updateTrack = (trackId: number, patch: TrackPatch) =>
   })
 
 /** 여러 트랙의 켜짐/꺼짐·잠금을 한 번에 (솔로). 전부 저장되거나 전부 실패한다 */
+/** 트랙 삭제 (그 트랙의 클립·이펙트도 함께) */
+export const deleteTrack = (trackId: number) => request<void>(`/api/tracks/${trackId}`, { method: 'DELETE' })
+
 export const updateTrackStates = (
   projectId: number,
   changes: { id: number; muted?: boolean; locked?: boolean }[],

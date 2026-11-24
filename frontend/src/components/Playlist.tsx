@@ -77,6 +77,8 @@ interface Props {
   /** 왼쪽 목록의 스템을 끌어다 놓음. trackIndex가 null이면 새 트랙 */
   onDropStem: (stemId: number, trackIndex: number | null, tick: number) => void
   onTrackChange: (track: Track, patch: TrackPatch) => void
+  /** 트랙 삭제 (클립·이펙트 포함) */
+  onDeleteTrack: (track: Track) => void
   /** 켜기/끄기·솔로·잠금: 여러 트랙이 한 번에 바뀔 수 있다 */
   onTrackStates: (changes: StateChange[]) => void
   /** 이펙트 패널이 열린 트랙 */
@@ -835,6 +837,7 @@ export function Playlist(props: Props) {
                   onSolo={() => props.onTrackStates(soloTrack(tracks, track.id))}
                   onToggleLock={() => props.onTrackStates(toggleLock(track))}
                   onChange={(patch) => props.onTrackChange(track, patch)}
+                  onDelete={() => props.onDeleteTrack(track)}
                   fxOpen={props.fxTrackId === track.id}
                   effectsAllowed={props.effectsAllowed}
                   onToggleEffects={() => props.onToggleEffects(track)}

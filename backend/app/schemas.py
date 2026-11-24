@@ -442,9 +442,26 @@ class JoinRequest(BaseModel):
     token: str = Field(min_length=10, max_length=64)
 
 
+class ViewerOut(BaseModel):
+    user_id: int
+    display_name: str
+
+
+class LiveState(BaseModel):
+    """실시간 동기화: 프로젝트 지문(version)과 지금 보고 있는 사람들.
+    보낸 since가 지금 version과 다르면(누군가 바꿨으면) 전체 프로젝트도 함께 보낸다"""
+
+    version: str
+    viewers: list[ViewerOut]
+    project: "ProjectDetail | None" = None
+
+
 class ProjectDetail(ProjectOut):
     """프로젝트를 열 때 한 번에 받는 전체 정보 (스템, 트랙, 클립, 메모)."""
 
     stems: list[StemOut]
     tracks: list[TrackOut]
     memos: list[MemoOut]
+
+
+LiveState.model_rebuild()

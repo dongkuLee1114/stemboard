@@ -11,7 +11,10 @@ import {
   deleteEffect,
   deleteMemo,
   deleteStem,
+  deleteTrack,
+  getLive,
   getProject,
+  leaveLive,
   reorderEffects,
   translateMemo,
   updateMemo,
@@ -36,6 +39,7 @@ import {
   type Stem,
   type Track,
   type TrackPatch,
+  type Viewer,
 } from './api'
 import { AudioEngine } from './audio/engine'
 import { planRingMod, ringModSettings, toggleSidechain } from './audio/ringMod'
@@ -51,7 +55,8 @@ import { Playlist } from './components/Playlist'
 import { StemBrowser } from './components/StemBrowser'
 import { Transport } from './components/Transport'
 import { useAuth } from './auth'
-import { markOpened, shareUrl, startingProject } from './currentProject'
+import { goToPicker, markOpened, shareUrl, startingProject } from './currentProject'
+import { startLiveSync } from './live'
 import { clipCountsByStem, withoutStems } from './stems'
 import { guessBpm } from './stemBpm'
 import { openTodoCount, type TargetSetting } from './memos'
@@ -598,7 +603,12 @@ function Workspace({ project, setProject }: WorkspaceProps) {
 
   // ---------- 편집 ----------
 
-  const update = (fn: (p: ProjectDetail) => ProjectDetail) => setProject((prev) => (prev ? fn(prev) : prev))
+  /** 내가 화면을 바꾼 마지막 시각 (실시간 동기화가 방금 한 내 편집을 덮어쓰지 않게) */
+  const localEditAt = useRef(0)
+  const update = (fn: (p: ProjectDetail) => ProjectDetail) => {
+    localEditAt.current = Date.now()
+    setProject((prev) => (prev ? fn(prev) : prev))
+  }
   const setTracks = (fn: (tracks: Track[]) => Track[]) => update((p) => ({ ...p, tracks: fn(p.tracks) }))
 
   /**
@@ -621,6 +631,24 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     setTracks((t) => [...t, track])
     return track
   }
+
+  /** 트랙 삭제 (클립·이펙트 포함). 클립 편집과 같은 줄에 세워 순서가 어긋나지 않게 */
+  function deleteTrackAction(track: Track) {
+    // 곧 사라질 트랙·이펙트의 저장 대기를 취소 (없는 트랙에 저장하려다 오류가 나지 않게)
+    clearTimeout(pendingTrackSaves.current.get(track.id)?.timer)
+    pendingTrackSaves.current.delete(track.id)
+    for (const effect of track.effects) {
+      clearTimeout(pendingEffectSaves.current.get(effect.id)?.timer)
+      pendingEffectSaves.current.delete(effect.id)
+    }
+    if (fxTrackId === track.id) setFxTrackId(null)
+    for (const clip of track.clips) serverClips.delete(clip.id)
+    history.clear() // 지운 트랙의 클립은 되살릴 수 없다
+    syncHistory()
+    setTracks((ts) => ts.filter((t) => t.id !== track.id))
+    void enqueueClips(() => deleteTrack(track.id))
+  }
+
 
   async function changeBpm(bpm: number) {
     update((p) => ({ ...p, bpm }))
@@ -703,6 +731,8 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   /** 서버에 저장된 것으로 확인된 클립 (되돌리기의 '바뀌기 전' 모습) */
   const [serverClips] = useState(() => new Map(project.tracks.flatMap((t) => t.clips.map((c) => [c.id, c]))))
   const clipQueue = useRef<Promise<void>>(Promise.resolve())
+  /** 줄 서 있거나 저장 중인 클립 배치 수 */
+  const clipsPending = useRef(0)
 
   function resetServerClips(tracks: Track[]) {
     serverClips.clear()
@@ -717,6 +747,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
   }
 
   function enqueueClips(task: () => Promise<void>) {
+    clipsPending.current++
     clipQueue.current = clipQueue.current.then(async () => {
       try {
         await task()
@@ -724,6 +755,8 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         history.clear() // 서버와 어긋났을 수 있으니 기록은 버린다
         syncHistory()
         await resync(err)
+      } finally {
+        clipsPending.current--
       }
     })
     return clipQueue.current
@@ -812,6 +845,62 @@ function Workspace({ project, setProject }: WorkspaceProps) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  // ---------- 실시간 동기화 · 함께 보는 사람 ----------
+
+  const [viewers, setViewers] = useState<Viewer[]>([])
+  const pointerDown = useRef(false)
+  useEffect(() => {
+    const down = () => (pointerDown.current = true)
+    const up = () => (pointerDown.current = false)
+    window.addEventListener('pointerdown', down, true)
+    window.addEventListener('pointerup', up, true)
+    window.addEventListener('pointercancel', up, true)
+    return () => {
+      window.removeEventListener('pointerdown', down, true)
+      window.removeEventListener('pointerup', up, true)
+      window.removeEventListener('pointercancel', up, true)
+    }
+  }, [])
+
+  /** 다른 사람이 바꾼 내용을 지금 덮어써도 되는지: 내가 편집 중(저장 대기·드래그·입력·방금 바꿈)이면 다음 번에 */
+  const canApplyRemote = useEffectEvent(
+    () =>
+      clipsPending.current === 0 &&
+      pendingTrackSaves.current.size === 0 &&
+      pendingEffectSaves.current.size === 0 &&
+      Object.keys(pendingProjectSave.current.patch).length === 0 &&
+      !pointerDown.current &&
+      !isTyping(document.activeElement) &&
+      Date.now() - localEditAt.current > 1500,
+  )
+  const applyRemote = useEffectEvent((fresh: ProjectDetail) => {
+    if (JSON.stringify(fresh) === JSON.stringify(project)) return // 내 편집이 돌아온 것 (이미 같음)
+    resetServerClips(fresh.tracks)
+    setProject(fresh)
+  })
+  useEffect(() => {
+    const sync = startLiveSync({
+      projectId: project.id,
+      fetchLive: getLive,
+      canApply: () => canApplyRemote(),
+      onRemote: (fresh) => applyRemote(fresh),
+      onViewers: setViewers,
+      onGone: () => goToPicker(), // 지워졌거나 더 이상 볼 수 없는 프로젝트
+      hidden: () => document.hidden,
+    })
+    const onVisible = () => !document.hidden && sync.pollNow()
+    const onLeave = () => leaveLive(project.id)
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('pagehide', onLeave)
+    return () => {
+      sync.stop()
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('pagehide', onLeave)
+      leaveLive(project.id)
+    }
+  }, [project.id])
+  const others = viewers.filter((v) => v.user_id !== user.id)
+
   return (
     <div className="daw">
       <header className="topbar">
@@ -830,6 +919,16 @@ function Workspace({ project, setProject }: WorkspaceProps) {
         <button className="share-link" onClick={() => void copyLink()} title="공유 링크 복사 (이 링크로 들어온 계정은 함께 작업할 수 있어요)">
           링크 복사
         </button>
+        {others.length > 0 && (
+          <div className="viewers" title={`함께 보는 중: ${others.map((v) => v.display_name).join(', ')}`}>
+            {others.slice(0, 4).map((v) => (
+              <span key={v.user_id} className="viewer" style={{ background: `hsl(${(v.user_id * 137) % 360} 55% 45%)` }}>
+                {[...v.display_name][0]?.toUpperCase()}
+              </span>
+            ))}
+            <span className="viewers-label">{others.length === 1 ? `${others[0].display_name} 함께 보는 중` : `${others.length}명 함께`}</span>
+          </div>
+        )}
         {/* key: 서버 값이 바뀌면(되돌리기 등) 입력칸도 새 값으로 다시 시작 */}
         <Transport
           playing={playing}
@@ -915,6 +1014,7 @@ function Workspace({ project, setProject }: WorkspaceProps) {
           onDropFiles={(files, tick) => void dropFiles(files, tick)}
           onDropStem={(stemId, trackIndex, tick) => void dropStem(stemId, trackIndex, tick)}
           onTrackChange={changeTrack}
+          onDeleteTrack={(track) => deleteTrackAction(track)}
           onTrackStates={(changes) => void changeTrackStates(changes)}
           fxTrackId={fxTrack?.id ?? null}
           effectsAllowed={effectsAllowed}
