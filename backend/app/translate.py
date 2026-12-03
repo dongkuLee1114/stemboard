@@ -9,7 +9,7 @@ logger = logging.getLogger("uvicorn.error")
 
 LANGUAGE_NAMES = {"ko": "Korean", "en": "English", "ja": "Japanese"}
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_URL = "https://gemini-proxy.donggu7212.workers.dev/v1beta/models/{model}:generateContent"
 
 # Gemini 응답을 기다리는 최대 시간 (초). 화면(프론트)은 이보다 조금 더 기다린다
 TIMEOUT_SECONDS = 20
