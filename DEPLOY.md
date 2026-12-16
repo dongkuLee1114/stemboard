@@ -14,15 +14,15 @@
   ```powershell
   cd backend
   $env:DATABASE_URL = "<Neon 주소>"
-  python -m app.accounts create free free --plan free
-  python -m app.accounts create pro pro --plan pro
+  python -m app.accounts create <아이디> "<비밀번호>" --plan free
+  python -m app.accounts create <아이디> "<비밀번호>" --plan pro
   python -m app.accounts list
   Remove-Item Env:DATABASE_URL
   ```
   같은 아이디로 다시 create하면 비밀번호·플랜이 바뀌고, 그 계정의 기존 로그인은 끊긴다.
 - 프로젝트는 만든 계정의 것. 다른 계정은 '링크 복사'로 만든 공유 링크(`/p/{id}?share=<키>`)로 들어와야 하고,
   한 번 들어오면 그 사람 목록의 '공유받은 프로젝트'에 남는다. 주인만 지울 수 있다.
-- 로그인 기능 전에 만든 프로젝트는 주인이 없어서 아무에게도 안 보인다 → `python -m app.accounts claim pro`
+- 로그인 기능 전에 만든 프로젝트는 주인이 없어서 아무에게도 안 보인다 → `python -m app.accounts claim <아이디>`
 
 ## 스템 업로드 흐름
 
